@@ -31,7 +31,7 @@ APP_ID = "vintedbot"
 TOKEN_TTL = 3600
 ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # 32 znaki, bez I/O/0/1 — dzieli 256, więc losowanie bez stronniczości
 
-# Klucz publiczny Ed25519 serwera licencji (para kluczy jest w Workerze jako sekret TOKEN_KEY).
+# Klucz publiczny Ed25519 serwera licencji (para kluczy jest w Cloud Run jako sekret TOKEN_KEY).
 # Można go nadpisać zmienną LICENSE_PUBLIC_KEY w .env (np. po rotacji kluczy).
 DEFAULT_PUBLIC_KEY = "fB10OAWXMoqOO6nKMRUHTnVH7W-viJqiUmXZioodpfU"
 
@@ -214,7 +214,7 @@ def parse_public_key(text: Any) -> bytes | None:
 
 
 def jwk_from_seed(seed: bytes) -> dict[str, str]:
-    """Prywatny klucz JWK (Cloudflare secret TOKEN_KEY)."""
+    """Prywatny klucz JWK (sekret Cloud Run / Secret Manager: TOKEN_KEY)."""
     return {"kty": "OKP", "crv": "Ed25519", "d": b64u_encode(seed), "x": b64u_encode(ed25519_public_from_seed(seed))}
 
 
