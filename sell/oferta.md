@@ -20,16 +20,16 @@ Marża: przy 10 sprzedażach ≈ 5 000 zł, przy 20 ≈ 10 000 zł. Koszt po Two
 
 ## 2. Jak włączyć sprzedażową wersję bota (licencje)
 
-### Tryb polecany: serwer licencji (Cloudflare Worker, darmowy, 24/7)
+### Tryb polecany: serwer licencji (Google Cloud Run + Firestore, darmowy próg, 24/7)
 
-Kod aktywacyjny jest jednorazowy i przypisany do instalacji bota kupującego — nie da się go skopiować do drugiego bota ani użyć ponownie. Pełna instrukcja wdrożenia Workera: `worker/vintedbot_license/README.md` (KV `LICENSES`, sekrety `TOKEN_KEY` i `ADMIN_TOKEN`).
+Kod aktywacyjny jest jednorazowy i przypisany do instalacji bota kupującego — nie da się go skopiować do drugiego bota ani użyć ponownie. Pełna instrukcja wdrożenia: `gcp_license/README.md` (Cloud Run + Firestore + Secret Manager: sekrety `TOKEN_KEY` i `ADMIN_TOKEN`).
 
-1. Wdróż `worker/vintedbot_license/worker.js` na Cloudflare (darmowy plan) i zanotuj adres `https://vintedbot-license.<subdomena>.workers.dev`.
+1. Wdróż `gcp_license/` na Google Cloud Run + Firestore (Cloud Shell, komendy w `gcp_license/README.md`) i zanotuj adres usługi, np. `https://vintedbot-license-xxxxx-uw.a.run.app`.
 2. W `.env` swojego (sprzedażowego) bota ustaw:
    ```
    REQUIRE_LICENSE=1
-   LICENSE_SERVER_URL=https://vintedbot-license.<subdomena>.workers.dev
-   LICENSE_ADMIN_TOKEN=<ADMIN_TOKEN z Cloudflare — TYLKO u Ciebie>
+   LICENSE_SERVER_URL=https://vintedbot-license-xxxxx-uw.a.run.app
+   LICENSE_ADMIN_TOKEN=<ADMIN_TOKEN z Google Secret Manager — TYLKO u Ciebie>
    ACCESS_DAYS=30
    PLAN_MONTH_LABEL=349,99 zł / 30 dni
    PLAN_LIFETIME_LABEL=499,99 zł — na zawsze
@@ -65,7 +65,7 @@ Kod aktywacyjny jest jednorazowy i przypisany do instalacji bota kupującego —
    const PAYMENT_URL = "https://twoj-sklep.pl/platnosc";
    const CONTACT = "@twoj_telegram";
    ```
-2. Wrzucić plik na dowolny hosting statyczny (GitHub Pages, Netlify, Cloudflare Pages) albo sprzedawać link bezpośrednio.
+2. Wrzucić plik na dowolny hosting statyczny (GitHub Pages, Netlify, Firebase Hosting) albo sprzedawać link bezpośrednio.
 
 ## 4. Co wysyłasz kupującemu (paczka ZIP)
 
@@ -120,7 +120,7 @@ Compress-Archive -Path bot.py,app,requirements.txt,.env.example,run.bat,Dockerfi
 
 ## 7. Checklista przed pierwszą sprzedażą
 
-- [ ] Wdrożony Worker licencji (`worker/vintedbot_license/`) i `/health` zwraca `token_key_ready: true`.
+- [ ] Wdrożona usługa licencji na Google Cloud Run (`gcp_license/`) i `/health` zwraca `token_key_ready: true`.
 - [ ] W Twoim `.env`: `REQUIRE_LICENSE=1`, `LICENSE_SERVER_URL`, `LICENSE_ADMIN_TOKEN` (sekret zostaje tylko u Ciebie), `LICENSE_SECRET` (awaryjnie), `ADMIN_IDS`.
 - [ ] W paczce kupującego: `REQUIRE_LICENSE=1`, `LICENSE_SERVER_URL`, `CONTACT`, `ACCESS_DAYS=30` — **bez** `LICENSE_ADMIN_TOKEN` i bez Twojego `.env`.
 - [ ] Podmienione `PAYMENT_URL` i `CONTACT` w `sell/index.html`.
