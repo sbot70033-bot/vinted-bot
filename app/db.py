@@ -207,6 +207,11 @@ class DB:
                 "SELECT id FROM payments WHERE tg_id=? AND status='pending' ORDER BY id DESC LIMIT 1", (int(tg_id),)
             ).fetchone()
             if row:
+                # uzytkownik zmienil plan przed potwierdzeniem — aktualizujemy to samo zgloszenie
+                c.execute(
+                    "UPDATE payments SET username=?, amount=?, plan_days=? WHERE id=? AND status='pending'",
+                    (username, amount, int(plan_days), int(row["id"])),
+                )
                 return int(row["id"])
             cur = c.execute(
                 "INSERT INTO payments (tg_id, username, amount, plan_days, status, created_at) VALUES (?,?,?,?, 'pending', ?)",
