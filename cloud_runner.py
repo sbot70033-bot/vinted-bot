@@ -23,7 +23,7 @@ import sys
 import threading
 import time
 
-from app import config
+from app import config, license_server
 from app.db import DB, CookieStore
 from app.notifier import Notifier
 from app.scanner import Scanner
@@ -48,6 +48,9 @@ def main() -> int:
     notifier = Notifier(tg)
     scanner = Scanner(db, client, notifier)
     bot = Bot(db, tg, notifier, scanner)
+
+    # Licencja serwerowa: kazdy tick (nowy proces) odswieza token, zeby wykryc wycofanie/wygasniecie.
+    bot._maybe_refresh_license()
 
     # 1) Telegram: everything that arrived since the last tick (non-blocking getUpdates)
     handled = 0
@@ -79,13 +82,23 @@ def main() -> int:
     if pruned:
         log.info("Pruned %d old seen rows", pruned)
 
+    # Licencja serwerowa: bez waznej licencji instalacji nie sprawdzamy zadnych filtrow.
+    server_mode = bool(config.REQUIRE_LICENSE and license_server.enabled())
+    instance_ok = False
+    if server_mode:
+        instance_ok = license_server.instance_active(db)
+        if not instance_ok:
+            log.info("Licence inactive for this instance — skipping filter runs this tick")
+
     ran = 0
-    while ran < max_filters and time.time() - started < budget:
+    while (not server_mode) or instance_ok:
+        if ran >= max_filters or time.time() - started >= budget:
+            break
         cooldown = float(db.get_meta("cooldown_until", "0") or 0)
         if cooldown > time.time():
             log.info("Vinted cooldown active for %d s — skipping filter runs this tick", int(cooldown - time.time()))
             break
-        f = db.next_due_filter(int(time.time()))
+        f = db.next_due_filter(int(time.time()), ignore_user_license=instance_ok)
         if not f:
             break
         scanner._run_filter(f)
