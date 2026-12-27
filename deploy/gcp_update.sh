@@ -5,7 +5,7 @@
 #   gcloud compute ssh vinted-bot --zone=us-west1-b --quiet --command="sudo bash -c 'curl -fsSL https://raw.githubusercontent.com/sbot70033-bot/vinted-bot/main/deploy/gcp_update.sh | bash'"
 #
 # Opcjonalnie: nadpisz ustawienia platnosci (zapisz a sie w /opt/vinted-bot/.env, .env jest zachowany miedzy aktualizacjami):
-#   gcloud compute ssh vinted-bot --zone=us-west1-b --quiet --command="sudo PRICE_LABEL='29,99 zł / 30 dni' ACCESS_DAYS=30 PAYMENT_BLIK='+48 600 000 000' PAYMENT_RECEIVER='Jan Kowalski' CONTACT='@nick' bash -c 'curl -fsSL https://raw.githubusercontent.com/sbot70033-bot/vinted-bot/main/deploy/gcp_update.sh | bash'"
+#   gcloud compute ssh vinted-bot --zone=us-west1-b --quiet --command="sudo ACCESS_DAYS=30 PLAN_MONTH_LABEL='349,99 zł / 30 dni' PLAN_LIFETIME_LABEL='499,99 zł — na zawsze' PAYMENT_BLIK='+48 600 000 000' PAYMENT_RECEIVER='Jan Kowalski' CONTACT='@nick' bash -c 'curl -fsSL https://raw.githubusercontent.com/sbot70033-bot/vinted-bot/main/deploy/gcp_update.sh | bash'"
 #
 # Co robi:
 #   1. pobiera kod z GitHuba (app/, bot.py, cloud_runner.py, requirements.txt) — NIE rusza data/bot.db ani .env,
@@ -49,7 +49,7 @@ import os
 import sys
 
 path = sys.argv[1]
-keys = ("REQUIRE_LICENSE", "ACCESS_DAYS", "PRICE_LABEL", "PAYMENT_BLIK", "PAYMENT_RECEIVER", "PAYMENT_URL", "CONTACT")
+keys = ("REQUIRE_LICENSE", "ACCESS_DAYS", "PLAN_MONTH_LABEL", "PLAN_LIFETIME_LABEL", "PAYMENT_BLIK", "PAYMENT_RECEIVER", "PAYMENT_URL", "CONTACT")
 overrides = {k: os.environ[k].strip() for k in keys if os.environ.get(k, "").strip()}
 defaults = {"REQUIRE_LICENSE": "1", "ACCESS_DAYS": "30"}
 
