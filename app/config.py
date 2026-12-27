@@ -99,7 +99,7 @@ PAYMENT_BLIK = os.environ.get("PAYMENT_BLIK", "").strip()
 PAYMENT_RECEIVER = os.environ.get("PAYMENT_RECEIVER", "").strip()
 CONTACT = os.environ.get("CONTACT", "").strip()
 
-# Licencja serwerowa (wspólny serwer licencji — Cloudflare Worker, patrz worker/vintedbot_license/).
+# Licencja serwerowa (wspólny serwer licencji — Google Cloud Run + Firestore, patrz gcp_license/).
 # Gdy LICENSE_SERVER_URL jest ustawione, bot działa w trybie licencji przypisanej do instalacji:
 # kupujący robi /kod -> sprzedawca wydaje kod (/wydaj) -> kupujący wpisuje /aktywuj VNT-...
 LICENSE_SERVER_URL = os.environ.get("LICENSE_SERVER_URL", "").strip().rstrip("/")
