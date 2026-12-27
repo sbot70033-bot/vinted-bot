@@ -290,19 +290,28 @@ class DB:
         with self.conn() as c:
             c.execute("UPDATE filters SET last_run_at=?, last_error=? WHERE id=?", (int(time.time()), error, int(filter_id)))
 
-    def next_due_filter(self, now: int) -> dict[str, Any] | None:
+    def next_due_filter(self, now: int, ignore_user_license: bool = False) -> dict[str, Any] | None:
+        """Najblizszy filtr do sprawdzenia. ignore_user_license=True (licencja serwerowa instalacji):
+        licencja dotyczy calego bota, wiec nie wymagamy osobnej aktywacji kazdego uzytkownika."""
+        lic_sql = (
+            ""
+            if ignore_user_license
+            else "AND (u.is_admin = 1 OR (u.activated = 1 AND (u.activated_until IS NULL OR u.activated_until = 0 OR u.activated_until > ?))) "
+        )
+        args: list[Any] = []
+        if not ignore_user_license:
+            args.append(int(now))
+        args.append(int(now))
         with self.conn() as c:
             row = c.execute(
                 """SELECT f.*, u.interval AS user_interval
                    FROM filters f JOIN users u ON u.tg_id = f.tg_id
                    WHERE f.active = 1 AND u.active = 1
-                     AND (u.is_admin = 1
-                          OR (u.activated = 1 AND (u.activated_until IS NULL OR u.activated_until = 0 OR u.activated_until > ?)))
-                     AND (f.last_run_at IS NULL
+                     """ + lic_sql + """AND (f.last_run_at IS NULL
                           OR f.last_run_at + COALESCE(f.interval, u.interval, 120) <= ?)
                    ORDER BY COALESCE(f.last_run_at, 0) ASC, f.id ASC
                    LIMIT 1""",
-                (int(now), int(now)),
+                args,
             ).fetchone()
             return dict(row) if row else None
 
