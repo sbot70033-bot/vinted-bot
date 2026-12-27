@@ -182,11 +182,18 @@ class Bot:
             until = int(user.get("activated_until") or 0)
             if until and until <= int(time.time()):
                 lines += [f"⌛️ <b>Twój dostęp wygasł</b> ({fmt_date(until)}). Przedłuż go, aby dalej korzystać z bota.", ""]
+        price = esc(config.PRICE_LABEL)
+        low = price.lower()
+        extra = ""
+        if config.ACCESS_DAYS and not any(w in low for w in ("dni", "tyg", "mies", "rok")):
+            extra = f" · dostęp na {config.ACCESS_DAYS} dni"
+        elif not config.ACCESS_DAYS and "beztermin" not in low and "na zawsze" not in low:
+            extra = " · dostęp bezterminowy"
         lines += [
             "🔑 <b>Aktywacja</b>",
             "",
             "Aby korzystać z bota (filtry, alerty, /test), wykup dostęp.",
-            f"💳 Cena: <b>{esc(config.PRICE_LABEL)}</b>" + (f" · dostęp na {config.ACCESS_DAYS} dni" if config.ACCESS_DAYS else " · dostęp bezterminowy"),
+            f"💳 Cena: <b>{price}</b>{extra}",
         ]
         methods = self._payment_methods_lines()
         if methods:
