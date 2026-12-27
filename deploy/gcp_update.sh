@@ -7,6 +7,10 @@
 # Opcjonalnie: nadpisz ustawienia platnosci (zapisz a sie w /opt/vinted-bot/.env, .env jest zachowany miedzy aktualizacjami):
 #   gcloud compute ssh vinted-bot --zone=us-west1-b --quiet --command="sudo ACCESS_DAYS=30 PLAN_MONTH_LABEL='349,99 zł / 30 dni' PLAN_LIFETIME_LABEL='499,99 zł — na zawsze' PAYMENT_BLIK='+48 600 000 000' PAYMENT_RECEIVER='Jan Kowalski' CONTACT='@nick' bash -c 'curl -fsSL https://raw.githubusercontent.com/sbot70033-bot/vinted-bot/main/deploy/gcp_update.sh | bash'"
 #
+# Licencja serwerowa (opcjonalnie, patrz worker/vintedbot_license/README.md):
+#   LICENSE_SERVER_URL i LICENSE_ADMIN_TOKEN dopisz recznie w /opt/vinted-bot/.env
+#   (sekrety lepiej zostawic w .env niz w historii komend Cloud Shell).
+#
 # Co robi:
 #   1. pobiera kod z GitHuba (app/, bot.py, cloud_runner.py, requirements.txt) — NIE rusza data/bot.db ani .env,
 #   2. dosypuje brakujace / nadpisane ustawienia w .env (LICENSE_SECRET generuje raz i juz zostaje),
@@ -49,7 +53,7 @@ import os
 import sys
 
 path = sys.argv[1]
-keys = ("REQUIRE_LICENSE", "ACCESS_DAYS", "PLAN_MONTH_LABEL", "PLAN_LIFETIME_LABEL", "PAYMENT_BLIK", "PAYMENT_RECEIVER", "PAYMENT_URL", "CONTACT")
+keys = ("REQUIRE_LICENSE", "ACCESS_DAYS", "PLAN_MONTH_LABEL", "PLAN_LIFETIME_LABEL", "PAYMENT_BLIK", "PAYMENT_RECEIVER", "PAYMENT_URL", "CONTACT", "LICENSE_SERVER_URL", "LICENSE_PUBLIC_KEY", "LICENSE_ADMIN_TOKEN", "LICENSE_GRACE_HOURS", "LICENSE_CHECK_INTERVAL")
 overrides = {k: os.environ[k].strip() for k in keys if os.environ.get(k, "").strip()}
 defaults = {"REQUIRE_LICENSE": "1", "ACCESS_DAYS": "30"}
 
