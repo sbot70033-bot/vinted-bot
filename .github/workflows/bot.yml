@@ -59,6 +59,7 @@ jobs:
             fi
             echo "push rejected - rebasing onto remote state (attempt $i)"
             git fetch origin main
-            git reset --soft origin/main
+            # --mixed: HEAD i indeks = zdalny main (zachowuje pliki dodane zdalnie), worktree zostaje nasz
+            git reset --mixed origin/main
             sleep 2
           done
