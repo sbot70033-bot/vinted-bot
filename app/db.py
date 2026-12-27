@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS users (
     first_name TEXT,
     is_admin INTEGER NOT NULL DEFAULT 0,
     activated INTEGER NOT NULL DEFAULT 1,
+    activated_until INTEGER NOT NULL DEFAULT 0,
     license_key TEXT,
     interval INTEGER,
     active INTEGER NOT NULL DEFAULT 1,
@@ -78,10 +79,35 @@ CREATE TABLE IF NOT EXISTS catalogs (
     PRIMARY KEY (id, domain)
 );
 
+CREATE TABLE IF NOT EXISTS payments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tg_id INTEGER NOT NULL,
+    username TEXT,
+    amount TEXT,
+    plan_days INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at INTEGER NOT NULL,
+    decided_at INTEGER,
+    decided_by INTEGER
+);
+
 CREATE INDEX IF NOT EXISTS idx_catalogs_title ON catalogs(title);
 CREATE INDEX IF NOT EXISTS idx_filters_tg ON filters(tg_id);
 CREATE INDEX IF NOT EXISTS idx_seen_seen_at ON seen(seen_at);
+CREATE INDEX IF NOT EXISTS idx_payments_status ON payments(status);
 """
+
+
+def license_active(user: dict[str, Any] | None, now: float | None = None) -> bool:
+    """Czy uzytkownik ma wazny dostep? Admin zawsze; aktywny = bez terminu (0) albo do przyszlej daty."""
+    if not user:
+        return False
+    if user.get("is_admin"):
+        return True
+    if not user.get("activated"):
+        return False
+    until = int(user.get("activated_until") or 0)
+    return until <= 0 or until > int(now if now is not None else time.time())
 
 
 class DB:
@@ -91,6 +117,10 @@ class DB:
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         with self.conn() as c:
             c.executescript(SCHEMA)
+            cols = {row["name"] for row in c.execute("PRAGMA table_info(users)").fetchall()}
+            if "activated_until" not in cols:
+                # migracja starszej bazy (dodanie kolumny z terminem waznosci dostepu)
+                c.execute("ALTER TABLE users ADD COLUMN activated_until INTEGER NOT NULL DEFAULT 0")
 
     # ------------------------------------------------------------------ infra
     @contextmanager
@@ -137,9 +167,69 @@ class DB:
         with self.conn() as c:
             c.execute("UPDATE users SET active=? WHERE tg_id=?", (1 if active else 0, tg_id))
 
-    def activate_user(self, tg_id: int, key: str) -> None:
+    def activate_user(self, tg_id: int, key: str | None = None, days: int = 0) -> int:
+        """Nadaje dostep. days=0 -> bez terminu (na zawsze); days>0 -> przedluza o days dni
+        (od teraz albo od obecnego wygasniecia, jesli dostep jeszcze trwa). Zwraca timestamp wygasniecia (0 = bez terminu)."""
+        now = int(time.time())
         with self.conn() as c:
-            c.execute("UPDATE users SET activated=1, license_key=? WHERE tg_id=?", (key, tg_id))
+            row = c.execute("SELECT activated, activated_until FROM users WHERE tg_id=?", (int(tg_id),)).fetchone()
+            if row is None:
+                return 0
+            if days and int(days) > 0:
+                cur = int(row["activated_until"] or 0)
+                base = cur if (row["activated"] and cur > now) else now
+                until = base + int(days) * 86400
+            else:
+                until = 0
+            if key:
+                c.execute("UPDATE users SET activated=1, license_key=?, activated_until=? WHERE tg_id=?", (key, until, int(tg_id)))
+            else:
+                c.execute("UPDATE users SET activated=1, activated_until=? WHERE tg_id=?", (until, int(tg_id)))
+            return until
+
+    def deactivate_user(self, tg_id: int) -> None:
+        with self.conn() as c:
+            c.execute("UPDATE users SET activated=0, activated_until=0 WHERE tg_id=?", (int(tg_id),))
+
+    def get_user_by_username(self, username: str) -> dict[str, Any] | None:
+        name = (username or "").strip().lstrip("@").lower()
+        if not name:
+            return None
+        with self.conn() as c:
+            row = c.execute("SELECT * FROM users WHERE lower(username)=?", (name,)).fetchone()
+            return dict(row) if row else None
+
+    # --------------------------------------------------------------- payments
+    def create_payment(self, tg_id: int, username: str | None, amount: str, plan_days: int) -> int:
+        """Zgloszenie platnosci; jesli user ma juz oczekujace, zwraca jego ID."""
+        with self.conn() as c:
+            row = c.execute(
+                "SELECT id FROM payments WHERE tg_id=? AND status='pending' ORDER BY id DESC LIMIT 1", (int(tg_id),)
+            ).fetchone()
+            if row:
+                return int(row["id"])
+            cur = c.execute(
+                "INSERT INTO payments (tg_id, username, amount, plan_days, status, created_at) VALUES (?,?,?,?, 'pending', ?)",
+                (int(tg_id), username, amount, int(plan_days), int(time.time())),
+            )
+            return int(cur.lastrowid)
+
+    def get_payment(self, payment_id: int) -> dict[str, Any] | None:
+        with self.conn() as c:
+            row = c.execute("SELECT * FROM payments WHERE id=?", (int(payment_id),)).fetchone()
+            return dict(row) if row else None
+
+    def pending_payments(self) -> list[dict[str, Any]]:
+        with self.conn() as c:
+            rows = c.execute("SELECT * FROM payments WHERE status='pending' ORDER BY id").fetchall()
+            return [dict(r) for r in rows]
+
+    def set_payment_status(self, payment_id: int, status: str, decided_by: int | None = None) -> None:
+        with self.conn() as c:
+            c.execute(
+                "UPDATE payments SET status=?, decided_at=?, decided_by=? WHERE id=? AND status='pending'",
+                (status, int(time.time()), decided_by, int(payment_id)),
+            )
 
     # ---------------------------------------------------------------- filters
     def create_filter(self, tg_id: int, data: dict[str, Any]) -> int:
@@ -200,12 +290,14 @@ class DB:
             row = c.execute(
                 """SELECT f.*, u.interval AS user_interval
                    FROM filters f JOIN users u ON u.tg_id = f.tg_id
-                   WHERE f.active = 1 AND u.active = 1 AND u.activated = 1
+                   WHERE f.active = 1 AND u.active = 1
+                     AND (u.is_admin = 1
+                          OR (u.activated = 1 AND (u.activated_until IS NULL OR u.activated_until = 0 OR u.activated_until > ?)))
                      AND (f.last_run_at IS NULL
                           OR f.last_run_at + COALESCE(f.interval, u.interval, 120) <= ?)
                    ORDER BY COALESCE(f.last_run_at, 0) ASC, f.id ASC
                    LIMIT 1""",
-                (int(now),),
+                (int(now), int(now)),
             ).fetchone()
             return dict(row) if row else None
 
@@ -342,6 +434,8 @@ class DB:
                 "active_filters": one("SELECT COUNT(*) FROM filters WHERE active=1"),
                 "seen": one("SELECT COUNT(*) FROM seen"),
                 "catalogs": one("SELECT COUNT(*) FROM catalogs"),
+                "pending_payments": one("SELECT COUNT(*) FROM payments WHERE status='pending'"),
+                "paid_payments": one("SELECT COUNT(*) FROM payments WHERE status='paid'"),
             }
 
 
