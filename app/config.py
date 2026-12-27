@@ -88,10 +88,14 @@ HF_SYNC_REPO = os.environ.get("HF_SYNC_REPO", "").strip()
 HF_SYNC_INTERVAL = max(30.0, _float("HF_SYNC_INTERVAL", 300.0))
 SEEN_TTL_DAYS = max(1, _int("SEEN_TTL_DAYS", 30))
 
+# Płatny dostęp (licencje / subskrypcja)
 REQUIRE_LICENSE = os.environ.get("REQUIRE_LICENSE", "0").strip() == "1"
 LICENSE_SECRET = os.environ.get("LICENSE_SECRET", "zmien-mnie-na-dlugi-losowy-ciag")
 PRICE_LABEL = os.environ.get("PRICE_LABEL", "499.99 zł")
-PAYMENT_URL = os.environ.get("PAYMENT_URL", "https://twoj-sklep.pl/platnosc")
-CONTACT = os.environ.get("CONTACT", "@twoj_telegram")
+ACCESS_DAYS = max(0, _int("ACCESS_DAYS", 30))  # ile dni dostępu daje jedno opłacenie (0 = bez terminu)
+PAYMENT_URL = os.environ.get("PAYMENT_URL", "").strip()
+PAYMENT_BLIK = os.environ.get("PAYMENT_BLIK", "").strip()
+PAYMENT_RECEIVER = os.environ.get("PAYMENT_RECEIVER", "").strip()
+CONTACT = os.environ.get("CONTACT", "").strip()
 
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").strip().upper()
