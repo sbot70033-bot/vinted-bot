@@ -72,7 +72,7 @@ jest w `data/bot.db`, więc przenosisz się bez konfigurowania od nowa.
   ```
   Skrypt pobiera `app/`, `bot.py`, `requirements.txt`, dopisuje brakujące zmienne do `.env`
   (m.in. losowy `LICENSE_SECRET` — generowany raz i zachowywany) i restartuje usługę.
-  Ustawienia płatności można nadpisać przy okazji aktualizacji: `sudo PRICE_LABEL='29,99 zł / 30 dni' PAYMENT_BLIK='+48 ...' CONTACT='@nick' bash -c '...'`.
+  Ustawienia płatności można nadpisać przy okazji aktualizacji: `sudo PLAN_MONTH_LABEL='349,99 zł / 30 dni' PLAN_LIFETIME_LABEL='499,99 zł — na zawsze' PAYMENT_BLIK='+48 ...' CONTACT='@nick' bash -c '...'`.
 
 ### GitHub Actions — wersja „cloud" (0 zł, bez karty, nic nie chodzi u Ciebie)
 Od 2026 Hugging Face wymaga płatnego PRO dla Docker Spaces na cpu-basic (API zwraca 402), więc
@@ -142,8 +142,9 @@ a bazę odzyska z datasetu (`app/hf_sync.py`).
 | `BROWSER_BOOTSTRAP_TIMEOUT` | `45` | ile sekund czekać na przejście challenge w przeglądarce |
 | `REQUIRE_LICENSE` | `0` | `1` = bot wymaga opłaconego/aktywowanego dostępu (paywall) |
 | `LICENSE_SECRET` | — | sekret do podpisywania kluczy (generuje go `deploy/gcp_update.sh`; klucze offline: `python sell/keys.py new`) |
-| `PRICE_LABEL` | `499.99 zł` | cena pokazywana w bocie i w zgłoszeniach płatności (dowolny tekst, np. `29,99 zł / 30 dni`) |
-| `ACCESS_DAYS` | `30` | ile dni dostępu daje jedno opłacenie (`0` = bez terminu); admin może nadpisać `/nadaj ID [dni]` |
+| `PLAN_MONTH_LABEL` | `349,99 zł / 30 dni` | cena planu miesięcznego pokazywana w bocie (dowolny tekst) |
+| `PLAN_LIFETIME_LABEL` | `499,99 zł — na zawsze` | cena planu dożywotniego pokazywana w bocie (dowolny tekst) |
+| `ACCESS_DAYS` | `30` | ile dni dostępu daje plan miesięczny (`0` = bez terminu); admin może nadpisać `/nadaj ID [dni]` |
 | `PAYMENT_BLIK`, `PAYMENT_RECEIVER` | puste | numer BLIK / przelew i odbiorca pokazywani przy aktywacji |
 | `PAYMENT_URL` | puste | link do płatności online (przycisk „Zapłać online” w bocie) |
 | `CONTACT` | puste | kontakt do admina pokazywany przy aktywacji |
@@ -165,22 +166,23 @@ a bazę odzyska z datasetu (`app/hf_sync.py`).
 | `/stop`, `/wznow` | wstrzymanie / wznowienie wszystkich powiadomień |
 | `/status` | liczba filtrów, stan dostępu, limity Vinted, częstotliwość |
 | `/anuluj` | przerwanie kreatora |
-| `/kup` (też `/oplata`, `/zaplac`) | cena, sposoby płatności, przycisk „✅ Zapłaciłem”, status dostępu |
+| `/kup` (też `/oplata`, `/zaplac`) | cennik (plan miesięczny + dożywotni), sposoby płatności, status dostępu |
 | `/aktywuj KLUCZ` | aktywacja kluczem licencyjnym (dostęp bezterminowy) |
 | `/admin` | statystyki + płatności (tylko `ADMIN_IDS`) |
-| `/platnosci` (admin) | oczekujące płatności z przyciskami: ✅ Aktywuj 30 dni / ♾ Na zawsze / ❌ Odrzuć |
+| `/platnosci` (admin) | oczekujące płatności z przyciskami dopasowanymi do planu: ✅ Aktywuj / ♾ Na zawsze / 📅 +30 dni / ❌ Odrzuć |
 | `/klucz [ile] [notatka]` (admin) | generuje klucze licencyjne (np. `/klucz 3 jan`) |
 | `/nadaj ID\|@nick [dni]` (admin) | nadaje dostęp (bez dni = `ACCESS_DAYS`, `0` = na zawsze) |
 | `/odbierz ID\|@nick` (admin) | wyłącza dostęp użytkownikowi |
 
 ### Płatny dostęp (jak działa paywall)
 
-`REQUIRE_LICENSE=1` → nowy użytkownik dostaje od razu ofertę (cena, BLIK/link, `/aktywuj`), a bez aktywacji nie może dodać filtru i jego filtry nie są sprawdzane. Gdy wygaśnie `activated_until`, skaner sam przestaje sprawdzać filtry tego użytkownika.
+`REQUIRE_LICENSE=1` → nowy użytkownik dostaje od razu cennik (plan miesięczny i dożywotni, BLIK/link, `/aktywuj`), a bez aktywacji nie może dodać filtru i jego filtry nie są sprawdzane. Gdy wygaśnie `activated_until`, skaner sam przestaje sprawdzać filtry tego użytkownika.
 
-1. Użytkownik klika **💳 Kup dostęp** (albo pisze `/kup`) → widzi cenę (`PRICE_LABEL`), numer BLIK / link (`PAYMENT_BLIK`, `PAYMENT_URL`) i tytuł płatności `VintedBot <jego ID>`.
-2. Po opłaceniu klika **✅ Zapłaciłem** → w bazie powstaje zgłoszenie `P<nr>`, a **wszyscy admini** dostają wiadomość z przyciskami: **✅ Aktywuj 30 dni**, **♾ Na zawsze**, **❌ Odrzuć**.
-3. Admin klika przycisk → użytkownik dostaje dostęp i wiadomość „🎉 Płatność potwierdzona! Dostęp aktywny do …”.
-4. Alternatywnie admin może: `/klucz 3 jan` (3 klucze, które sprzedaje się np. przez stronę `sell/`) → kupujący wpisuje `/aktywuj KLUCZ` (dostęp bezterminowy); albo ręcznie `/nadaj 123456789 30` / `/nadaj @nick 0`.
+1. Użytkownik klika **💳 Kup dostęp** (albo pisze `/kup`) → widzi dwa plany: **📅 Miesięczny — `PLAN_MONTH_LABEL`** (domyślnie 349,99 zł / 30 dni) i **♾ Dożywotni — `PLAN_LIFETIME_LABEL`** (domyślnie 499,99 zł — na zawsze), numer BLIK / link (`PAYMENT_BLIK`, `PAYMENT_URL`).
+2. Klika wybrany plan → dostaje kwotę i tytuł płatności (`VintedBot <jego ID>` dla miesięcznego, `VintedBot <jego ID> LIFE` dla dożywotniego) oraz przycisk **✅ Zapłaciłem — <kwota>**.
+3. Po opłaceniu klika ten przycisk → w bazie powstaje zgłoszenie `P<nr>` (zmiana planu przed potwierdzeniem aktualizuje to samo zgłoszenie), a **wszyscy admini** dostają wiadomość z przyciskami dopasowanymi do planu: przy miesięcznym **✅ Aktywuj 30 dni / ♾ Na zawsze / ❌ Odrzuć**, przy dożywotnim **✅ Aktywuj na zawsze / 📅 +30 dni / ❌ Odrzuć**.
+4. Admin klika przycisk → użytkownik dostaje dostęp (30 dni liczony od teraz lub od końca obecnego okresu; „na zawsze” = `activated_until=0`) i wiadomość „🎉 Płatność potwierdzona! Dostęp aktywny do …”.
+5. Alternatywnie admin może: `/klucz 3 jan` (3 klucze, które sprzedaje się np. przez stronę `sell/`) → kupujący wpisuje `/aktywuj KLUCZ` (dostęp bezterminowy); albo ręcznie `/nadaj 123456789 30` / `/nadaj @nick 0`.
 
 Ważne: płatność nie jest weryfikowana automatycznie przez bank — admin potwierdza ją jednym kliknięciem (albo odrzuca). Klucze offline generujesz też `python sell/keys.py new` (ten sam `LICENSE_SECRET`).
 
@@ -307,7 +309,7 @@ tests/, tools/          # testy offline; tools/gh_push.py (wgrywanie zmian do re
 
 Skrót (pełna instrukcja w `sell/oferta.md`):
 1. `sell/index.html` — podmień na dole `PAYMENT_URL` i `CONTACT`, wrzuć na hosting statyczny.
-2. W wersji sprzedażowej `.env`: `REQUIRE_LICENSE=1`, długi `LICENSE_SECRET`, `PRICE_LABEL=499.99 zł`.
+2. W wersji sprzedażowej `.env`: `REQUIRE_LICENSE=1`, długi `LICENSE_SECRET`, `PLAN_LIFETIME_LABEL=499,99 zł — na zawsze` (pakiet `sell/` bez zmian; `PRICE_LABEL` nie jest już używany).
 3. Klucz dla kupującego: `python sell/keys.py new jan-kowalski 1`.
 4. Kupujący: `/start` → płatność → `/aktywuj VNT-…` → `/nowy`.
 
