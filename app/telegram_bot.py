@@ -176,39 +176,93 @@ class Bot:
             lines.append(f"📩 Kontakt: {esc(config.CONTACT)}")
         return lines
 
+    def _plans(self) -> list[dict[str, Any]]:
+        """Dwa plany: miesieczny (ACCESS_DAYS dni) i dozywotni (bez terminu)."""
+        return [
+            {"code": "month", "icon": "📅", "title": "Miesięczny", "label": config.PLAN_MONTH_LABEL, "days": int(config.ACCESS_DAYS)},
+            {"code": "life", "icon": "♾", "title": "Dożywotni", "label": config.PLAN_LIFETIME_LABEL, "days": 0},
+        ]
+
+    @staticmethod
+    def _plan_what(days: int) -> str:
+        return f"{days} dni dostępu" if int(days) > 0 else "dostęp bezterminowy"
+
+    def _plan(self, code: str) -> dict[str, Any] | None:
+        for p in self._plans():
+            if p["code"] == (code or "").strip().lower():
+                return p
+        return None
+
     def _activation_text(self, chat_id: int | None = None, user: dict[str, Any] | None = None) -> str:
         lines: list[str] = []
         if user and user.get("activated"):
             until = int(user.get("activated_until") or 0)
             if until and until <= int(time.time()):
                 lines += [f"⌛️ <b>Twój dostęp wygasł</b> ({fmt_date(until)}). Przedłuż go, aby dalej korzystać z bota.", ""]
-        price = esc(config.PRICE_LABEL)
-        low = price.lower()
-        extra = ""
-        if config.ACCESS_DAYS and not any(w in low for w in ("dni", "tyg", "mies", "rok")):
-            extra = f" · dostęp na {config.ACCESS_DAYS} dni"
-        elif not config.ACCESS_DAYS and "beztermin" not in low and "na zawsze" not in low:
-            extra = " · dostęp bezterminowy"
         lines += [
             "🔑 <b>Aktywacja</b>",
             "",
             "Aby korzystać z bota (filtry, alerty, /test), wykup dostęp.",
-            f"💳 Cena: <b>{price}</b>{extra}",
+            "",
+            "💳 <b>Cennik</b>",
         ]
+        for p in self._plans():
+            lines.append(f"{p['icon']} {esc(p['title'])}: <b>{esc(p['label'])}</b>")
         methods = self._payment_methods_lines()
         if methods:
             lines.append("")
             lines += methods
-        lines += ["", f"🏷 Tytuł płatności: <code>VintedBot {chat_id if chat_id is not None else 'TWÓJ-ID'}</code>"]
-        lines.append("Po opłaceniu kliknij <b>✅ Zapłaciłem</b> — admin potwierdzi wpłatę i aktywuje dostęp (zwykle w kilka minut).")
+        lines += ["", f"🏷 Tytuł płatności: <code>VintedBot {chat_id if chat_id is not None else 'TWÓJ-ID'}</code> (dla planu dożywotniego: <code>VintedBot {chat_id if chat_id is not None else 'TWÓJ-ID'} LIFE</code>)"]
+        lines.append("Wybierz plan przyciskiem poniżej, zapłać, a potem naciśnij <b>✅ Zapłaciłem</b> — admin potwierdzi wpłatę i aktywuje dostęp (zwykle w kilka minut).")
         lines += ["", "Masz już klucz? Wyślij <code>/aktywuj TWOJ-KLUCZ</code>."]
         return "\n".join(lines)
 
     def _pay_kb(self) -> dict[str, Any]:
         rows: list[list[dict[str, str]]] = []
+        for p in self._plans():
+            rows.append([btn(f"{p['icon']} {p['title']} — {p['label']}", f"pay:plan:{p['code']}")])
         if config.PAYMENT_URL:
             rows.append([url_btn("🌐 Zapłać online", config.PAYMENT_URL)])
-        rows.append([btn("✅ Zapłaciłem", "pay:paid"), btn("🔑 Mam klucz", "pay:key")])
+        rows.append([btn("🔑 Mam klucz", "pay:key")])
+        return kb(*rows)
+
+    def _plan_message(self, chat_id: int, user: dict[str, Any], code: str) -> str:
+        """Wybrany plan -> instrukcja platnosci + przycisk „Zaplacilem”."""
+        p = self._plan(code)
+        if not p:
+            self._reply(chat_id, "Nieznany plan. Wpisz /kup.")
+            return "Nieznany plan"
+        days = int(p["days"])
+        title = f"VintedBot {chat_id} LIFE" if days == 0 else f"VintedBot {chat_id}"
+        lines = [
+            f"{p['icon']} <b>Plan: {esc(p['title'])}</b>",
+            f"💳 Kwota: <b>{esc(p['label'])}</b> — {self._plan_what(days)}",
+            "",
+        ]
+        methods = self._payment_methods_lines()
+        if methods:
+            lines += methods + [""]
+        lines.append(f"🏷 Tytuł płatności: <code>{title}</code>")
+        lines.append("Po opłaceniu naciśnij <b>✅ Zapłaciłem</b> — admin potwierdzi wpłatę i aktywuje dostęp (zwykle w kilka minut).")
+        rows = [
+            [btn(f"✅ Zapłaciłem — {p['label']}", f"pay:paid:{p['code']}")],
+            [btn("↩️ Zmień plan", "pay:info")],
+        ]
+        self._reply(chat_id, "\n".join(lines), reply_markup=kb(*rows))
+        return "Plan wybrany"
+
+    def _payment_admin_kb(self, pid: int, plan_days: int) -> dict[str, Any]:
+        days = int(plan_days or 0)
+        if days > 0:
+            rows = [
+                [btn(f"✅ Aktywuj {days} dni", f"pay:ok:{pid}"), btn("♾ Na zawsze", f"pay:forever:{pid}")],
+                [btn("❌ Odrzuć", f"pay:no:{pid}")],
+            ]
+        else:
+            rows = [
+                [btn("✅ Aktywuj na zawsze", f"pay:ok:{pid}"), btn(f"📅 +{config.ACCESS_DAYS} dni", f"pay:month:{pid}")],
+                [btn("❌ Odrzuć", f"pay:no:{pid}")],
+            ]
         return kb(*rows)
 
     def _user_label(self, u: dict[str, Any]) -> str:
@@ -634,8 +688,8 @@ class Bot:
             return
         if license_active(user):
             until = int(user.get("activated_until") or 0)
-            status = f"do <b>{fmt_date(until)}</b>" if until else "<b>bez terminu</b>"
-            extra = "\n\nMożesz przedłużyć dostęp w każdej chwili — nowy okres doliczy się do obecnego." if config.ACCESS_DAYS else ""
+            status = f"do <b>{fmt_date(until)}</b>" if until else "<b>bez terminu (na zawsze)</b>"
+            extra = "\n\nMożesz przedłużyć dostęp miesięczny w każdej chwili — nowy okres doliczy się do obecnego." if until else ""
             self._reply(
                 chat_id,
                 f"✅ <b>Twój dostęp jest aktywny</b> ({status}).{extra}\n\n" + self._activation_text(chat_id, None),
@@ -644,40 +698,40 @@ class Bot:
             return
         self._reply(chat_id, self._activation_text(chat_id, user), reply_markup=self._pay_kb())
 
-    def _payment_request(self, chat_id: int, user: dict[str, Any]) -> str:
-        """„✅ Zapłaciłem” — zapisuje zgłoszenie i powiadamia adminów z przyciskami aktywacji."""
+    def _payment_request(self, chat_id: int, user: dict[str, Any], plan_code: str) -> str:
+        """„✅ Zapłaciłem — <plan>” — zapisuje zgłoszenie i powiadamia adminów z przyciskami aktywacji."""
         if not config.REQUIRE_LICENSE:
             self._reply(chat_id, "Dostęp jest teraz darmowy — nic nie musisz płacić 🙂")
             return "Darmowy"
-        days = int(config.ACCESS_DAYS)
-        pid = self.db.create_payment(chat_id, user.get("username"), config.PRICE_LABEL, days)
+        p = self._plan(plan_code)
+        if not p:
+            self._reply(chat_id, "Najpierw wybierz plan: /kup")
+            return "Wybierz plan"
+        days = int(p["days"])
+        label = p["label"]
+        pid = self.db.create_payment(chat_id, user.get("username"), label, days)
         contact = f"\nPytania: {esc(config.CONTACT)}" if config.CONTACT else ""
         self._reply(
             chat_id,
             f"⏳ <b>Zgłoszenie płatności przyjęte</b> (nr P{pid}).\n\n"
-            f"Kwota: <b>{esc(config.PRICE_LABEL)}</b>"
-            + (f" · {days} dni dostępu" if days else "") + "\n"
+            f"Plan: <b>{esc(p['title'])}</b> — <b>{esc(label)}</b> ({self._plan_what(days)})\n"
             "Admin sprawdzi wpłatę i aktywuje dostęp — dostaniesz tu wiadomość.\n"
             f"Jeśli jeszcze nie zapłaciłeś, zrób to według instrukcji z /kup.{contact}",
         )
-        label = self._user_label(user)
+        label_u = self._user_label(user)
         txt = (
             f"💰 <b>Nowa płatność P{pid}</b>\n\n"
-            f"Użytkownik: {label}\n"
-            f"Plan: <b>{esc(config.PRICE_LABEL)}</b>" + (f" · {days} dni" if days else "") + "\n\n"
+            f"Użytkownik: {label_u}\n"
+            f"Plan: {p['icon']} <b>{esc(p['title'])}</b> — <b>{esc(label)}</b> ({self._plan_what(days)})\n\n"
             "Sprawdź wpłatę i potwierdź:"
         )
-        rows = [
-            [btn(f"✅ Aktywuj {days} dni" if days else "✅ Aktywuj", f"pay:ok:{pid}"), btn("♾ Na zawsze", f"pay:forever:{pid}")],
-            [btn("❌ Odrzuć", f"pay:no:{pid}")],
-        ]
         for admin_id in sorted(config.ADMIN_IDS):
             if admin_id != chat_id:
-                self._reply(admin_id, txt, reply_markup=kb(*rows))
+                self._reply(admin_id, txt, reply_markup=self._payment_admin_kb(pid, days))
         return "Zgłoszono"
 
     def _payment_decide(self, action: str, pid: int, chat_id: int, admin_user: dict[str, Any]) -> str:
-        """Admin klika przycisk przy zgłoszeniu: ok / forever / no."""
+        """Admin klika przycisk przy zgłoszeniu: ok / forever / month / no."""
         if not admin_user.get("is_admin"):
             self._reply(chat_id, "Brak dostępu.")
             return "Brak dostępu"
@@ -690,30 +744,33 @@ class Bot:
             return "Już rozpatrzone"
         uid = int(p["tg_id"])
         uname = f"@{p['username']}" if p.get("username") else f"ID {uid}"
-        if action == "ok":
-            days = int(p["plan_days"] or config.ACCESS_DAYS)
+        if action in ("ok", "forever", "month"):
+            if action == "forever":
+                days = 0
+            elif action == "month":
+                days = int(config.ACCESS_DAYS)
+            else:
+                days = int(p["plan_days"] or 0)
             until = self.db.activate_user(uid, days=days)
             self.db.set_payment_status(pid, "paid", chat_id)
-            until_txt = f"do {fmt_date(until)}" if until else "bezterminowo"
-            self._reply(chat_id, f"✅ P{pid}: aktywowano {uname} — dostęp {until_txt}.")
+            if until:
+                until_txt = f"do {fmt_date(until)}"
+                user_txt = f"Dostęp aktywny {until_txt}."
+                adm_txt = f"dostęp {until_txt}"
+                ack = "Aktywowano"
+            else:
+                until_txt = "bezterminowo (na zawsze)"
+                user_txt = "Dostęp aktywny <b>bez terminu</b> (na zawsze)."
+                adm_txt = "dostęp bezterminowy"
+                ack = "Aktywowano na zawsze"
+            self._reply(chat_id, f"✅ P{pid}: aktywowano {uname} — {adm_txt}.")
             target = self.db.get_user(uid) or {}
             self._reply(
                 uid,
-                f"🎉 <b>Płatność potwierdzona!</b> Dostęp aktywny {until_txt}.\n\nZaczynaj: /nowy albo /f ...",
+                f"🎉 <b>Płatność potwierdzona!</b> {user_txt}\n\nZaczynaj: /nowy albo /f ...",
                 reply_markup=self._menu(target),
             )
-            return "Aktywowano"
-        if action == "forever":
-            self.db.activate_user(uid, days=0)
-            self.db.set_payment_status(pid, "paid", chat_id)
-            self._reply(chat_id, f"✅ P{pid}: aktywowano {uname} — dostęp bezterminowy.")
-            target = self.db.get_user(uid) or {}
-            self._reply(
-                uid,
-                "🎉 <b>Płatność potwierdzona!</b> Dostęp aktywny <b>bez terminu</b>.\n\nZaczynaj: /nowy albo /f ...",
-                reply_markup=self._menu(target),
-            )
-            return "Aktywowano na zawsze"
+            return ack
         self.db.set_payment_status(pid, "rejected", chat_id)
         self._reply(chat_id, f"❌ P{pid} odrzucone ({uname}).")
         contact = f" Napisz: {esc(config.CONTACT)}" if config.CONTACT else ""
@@ -798,12 +855,14 @@ class Bot:
         rows: list[list[dict[str, str]]] = []
         for p in pend:
             uname = f"@{p['username']}" if p.get("username") else f"ID {p['tg_id']}"
+            days = int(p.get("plan_days") or 0)
+            rows_p = self._payment_admin_kb(int(p["id"]), days)["inline_keyboard"]
             lines.append(
                 f"<b>P{p['id']}</b> · {uname} (<code>{p['tg_id']}</code>) · {esc(p.get('amount') or '')}"
-                + (f" · {int(p['plan_days'])} dni" if int(p.get("plan_days") or 0) else "")
+                + (f" · {days} dni" if days else " · na zawsze")
                 + f" · zgłoszono {ago(p.get('created_at'))}"
             )
-            rows.append([btn(f"✅ P{p['id']}", f"pay:ok:{p['id']}"), btn("♾", f"pay:forever:{p['id']}"), btn("❌", f"pay:no:{p['id']}")])
+            rows.extend(rows_p)
         self._reply(chat_id, "\n".join(lines), reply_markup=kb(*rows))
 
     def cmd_activate(self, arg: str, chat_id: int, user: dict[str, Any]) -> None:
@@ -871,8 +930,14 @@ class Bot:
                 self.cmd_resume("", chat_id, user)
             elif data in ("menu:activate", "menu:buy", "pay:info"):
                 self.cmd_buy("", chat_id, user)
+            elif data.startswith("pay:plan:"):
+                ack = self._plan_message(chat_id, user, data.split(":", 2)[2])
             elif data == "pay:paid":
-                ack = self._payment_request(chat_id, user)
+                # stary przycisk bez wybranego planu — pokaz wybor planu zamiast zgadywac
+                self._reply(chat_id, self._activation_text(chat_id, user), reply_markup=self._pay_kb())
+                ack = "Wybierz plan"
+            elif data.startswith("pay:paid:"):
+                ack = self._payment_request(chat_id, user, data.split(":", 2)[2])
             elif data == "pay:key":
                 self._reply(chat_id, "🔑 Wyślij teraz wiadomość: <code>/aktywuj TWÓJ-KLUCZ</code>")
                 ack = "Wyślij klucz"
