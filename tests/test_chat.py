@@ -246,7 +246,8 @@ def test_license_gate():
             bot, db, tg, sc = make_bot(Path(tmp), require_license=True)
             # a brand-new user is not activated
             bot._dispatch(msg(222, "/start", uid=222))
-            assert "Aktywacja" in tg.last()["text"] and "499.99 zł" in tg.last()["text"]
+            assert "Aktywacja" in tg.last()["text"] and "499,99 zł" in tg.last()["text"]
+            assert "349,99 zł" in tg.last()["text"]
             bot._dispatch(msg(222, "/nowy", uid=222))
             assert "Aktywacja" in tg.last()["text"]
             assert db.get_wizard(222) is None
@@ -346,11 +347,16 @@ def test_delete_filter_command():
         assert "Nie masz żadnych filtrów" in tg.last()["text"]
 
 
+def _btn_datas(markup: dict) -> list[str]:
+    return [b.get("callback_data", "") for row in (markup or {}).get("inline_keyboard", []) for b in row]
+
+
 def test_payment_flow():
     old = (
         app_config.REQUIRE_LICENSE,
         app_config.ADMIN_IDS,
-        app_config.PRICE_LABEL,
+        app_config.PLAN_MONTH_LABEL,
+        app_config.PLAN_LIFETIME_LABEL,
         app_config.ACCESS_DAYS,
         app_config.CONTACT,
         app_config.PAYMENT_BLIK,
@@ -358,7 +364,8 @@ def test_payment_flow():
     )
     app_config.REQUIRE_LICENSE = True
     app_config.ADMIN_IDS = {111}
-    app_config.PRICE_LABEL = "29,99 zł / 30 dni"
+    app_config.PLAN_MONTH_LABEL = "349,99 zł / 30 dni"
+    app_config.PLAN_LIFETIME_LABEL = "499,99 zł — na zawsze"
     app_config.ACCESS_DAYS = 30
     app_config.CONTACT = "@admin"
     app_config.PAYMENT_BLIK = "+48 600 000 000"
@@ -366,38 +373,67 @@ def test_payment_flow():
     try:
         with tempfile.TemporaryDirectory() as tmp:
             bot, db, tg, sc = make_bot(Path(tmp), require_license=True)
-            # nowy user: /start pokazuje ofertę z płatnością i przyciskami
+            # nowy user: /start pokazuje cennik (2 plany) z płatnością i przyciskami
             bot._dispatch(msg(222, "/start", uid=222))
             txt = tg.last()["text"]
-            assert "Aktywacja" in txt and "29,99 zł / 30 dni" in txt and "+48 600 000 000" in txt, txt
-            datas = [b["callback_data"] for row in tg.last()["markup"]["inline_keyboard"] for b in row]
-            assert "pay:paid" in datas and "pay:key" in datas, datas
+            assert "Aktywacja" in txt and "349,99 zł / 30 dni" in txt and "499,99 zł — na zawsze" in txt, txt
+            assert "+48 600 000 000" in txt and "Miesięczny" in txt and "Dożywotni" in txt, txt
+            datas = _btn_datas(tg.last()["markup"])
+            assert "pay:plan:month" in datas and "pay:plan:life" in datas and "pay:key" in datas, datas
             # bez dostępu nie da się dodać filtru
             bot._dispatch(msg(222, "/nowy", uid=222))
             assert "Aktywacja" in tg.last()["text"] and db.get_wizard(222) is None
             bot._dispatch(msg(222, "/f nike | 20-80", uid=222))
             assert "Aktywacja" in tg.last()["text"]
 
-            # "Zapłaciłem" -> zgłoszenie + powiadomienie admina z przyciskami
-            before = len(tg.sent)
+            # wybór planu miesięcznego -> instrukcja płatności z kwotą i przyciskiem "Zapłaciłem"
+            bot._dispatch(cb(222, "pay:plan:month", uid=222))
+            txt = tg.last()["text"]
+            assert "Plan: Miesięczny" in txt and "349,99 zł / 30 dni" in txt and "30 dni dostępu" in txt, txt
+            assert "<code>VintedBot 222</code>" in txt and "VintedBot 222 LIFE" not in txt, txt
+            assert "pay:paid:month" in _btn_datas(tg.last()["markup"])
+            # wybór planu dożywotniego -> inny tytuł płatności
+            bot._dispatch(cb(222, "pay:plan:life", uid=222))
+            txt = tg.last()["text"]
+            assert "Plan: Dożywotni" in txt and "499,99 zł — na zawsze" in txt and "bezterminowy" in txt, txt
+            assert "<code>VintedBot 222 LIFE</code>" in txt, txt
+            assert "pay:paid:life" in _btn_datas(tg.last()["markup"])
+            # stary przycisk bez planu nie zgaduje planu — pokazuje wybór
             bot._dispatch(cb(222, "pay:paid", uid=222))
+            assert "pay:plan:month" in _btn_datas(tg.last()["markup"])
+            assert db.pending_payments() == []
+
+            # "Zapłaciłem — miesięczny" -> zgłoszenie + powiadomienie admina z przyciskami
+            before = len(tg.sent)
+            bot._dispatch(cb(222, "pay:paid:month", uid=222))
             sent = tg.sent[before:]
             user_msgs = [m for m in sent if m["chat_id"] == 222]
             admin_msgs = [m for m in sent if m["chat_id"] == 111]
-            assert any("Zgłoszenie płatności przyjęte" in m["text"] and "P1" in m["text"] for m in user_msgs), user_msgs
-            assert admin_msgs and "Nowa płatność P1" in admin_msgs[0]["text"], admin_msgs
-            adm_btns = [b["callback_data"] for row in admin_msgs[0]["markup"]["inline_keyboard"] for b in row]
+            assert any("Zgłoszenie płatności przyjęte" in m["text"] and "P1" in m["text"] and "Miesięczny" in m["text"] for m in user_msgs), user_msgs
+            assert admin_msgs and "Nowa płatność P1" in admin_msgs[0]["text"] and "349,99 zł / 30 dni" in admin_msgs[0]["text"], admin_msgs
+            adm_btns = _btn_datas(admin_msgs[0]["markup"])
             assert "pay:ok:1" in adm_btns and "pay:forever:1" in adm_btns and "pay:no:1" in adm_btns, adm_btns
-            # ponowne kliknięcie nie tworzy duplikatu
-            bot._dispatch(cb(222, "pay:paid", uid=222))
-            assert len(db.pending_payments()) == 1 and db.pending_payments()[0]["id"] == 1
+            p1 = db.get_payment(1)
+            assert p1["plan_days"] == 30 and p1["amount"] == "349,99 zł / 30 dni", p1
+
+            # zmiana planu przed potwierdzeniem aktualizuje to samo zgłoszenie (bez duplikatu)
+            bot._dispatch(cb(222, "pay:paid:life", uid=222))
+            pend = db.pending_payments()
+            assert len(pend) == 1 and pend[0]["id"] == 1, pend
+            assert pend[0]["plan_days"] == 0 and pend[0]["amount"] == "499,99 zł — na zawsze", pend[0]
+            # admin przy planie dożywotnim dostaje: Aktywuj na zawsze / +30 dni / Odrzuć
+            adm_btns = _btn_datas(tg.sent[-1]["markup"])
+            assert "pay:ok:1" in adm_btns and "pay:month:1" in adm_btns and "pay:no:1" in adm_btns, adm_btns
+            # wracamy do miesięcznego
+            bot._dispatch(cb(222, "pay:paid:month", uid=222))
+            assert db.get_payment(1)["plan_days"] == 30
 
             # nie-admin nie może zatwierdzić
             bot._dispatch(cb(222, "pay:ok:1", uid=222))
             assert "Brak dostępu" in tg.last()["text"]
             assert not license_active(db.get_user(222))
 
-            # admin zatwierdza -> user dostaje dostęp na 30 dni i wiadomość
+            # admin zatwierdza plan miesięczny -> user dostaje dostęp na 30 dni i wiadomość
             bot._dispatch(cb(111, "pay:ok:1", uid=111))
             u2 = db.get_user(222)
             assert u2["activated"] == 1 and license_active(u2), u2
@@ -458,15 +494,47 @@ def test_payment_flow():
             bot._dispatch(msg(222, "/klucz", uid=222))
             assert "Brak dostępu" in tg.last()["text"]
 
-            # admin: /platnosci — druga płatność oczekująca + odrzucenie
+            # admin: /platnosci — płatność za plan dożywotni: lista + odrzucenie
             bot._dispatch(msg(333, "/start", uid=333))
-            bot._dispatch(cb(333, "pay:paid", uid=333))
-            pid = db.pending_payments()[0]["id"]
+            bot._dispatch(cb(333, "pay:paid:life", uid=333))
+            p3 = db.pending_payments()[0]
+            assert p3["id"] == 2 and p3["plan_days"] == 0, p3
             bot._dispatch(msg(111, "/platnosci", uid=111))
-            assert f"P{pid}" in tg.last()["text"]
-            bot._dispatch(cb(111, f"pay:no:{pid}", uid=111))
-            assert db.get_payment(pid)["status"] == "rejected"
+            txt = tg.last()["text"]
+            assert "P2" in txt and "499,99 zł — na zawsze" in txt and "na zawsze" in txt, txt
+            plat_btns = _btn_datas(tg.last()["markup"])
+            assert "pay:ok:2" in plat_btns and "pay:month:2" in plat_btns and "pay:no:2" in plat_btns, plat_btns
+            bot._dispatch(cb(111, "pay:no:2", uid=111))
+            assert db.get_payment(2)["status"] == "rejected"
             assert not license_active(db.get_user(333))
+
+            # plan dożywotni: admin klika "Aktywuj na zawsze" -> activated_until = 0
+            bot._dispatch(msg(444, "/start", uid=444))
+            bot._dispatch(cb(444, "pay:paid:life", uid=444))
+            pid = db.pending_payments()[0]["id"]
+            assert db.get_payment(pid)["plan_days"] == 0
+            bot._dispatch(cb(111, f"pay:ok:{pid}", uid=111))
+            u4 = db.get_user(444)
+            assert u4["activated"] == 1 and u4["activated_until"] == 0 and license_active(u4), u4
+            assert any(m["chat_id"] == 444 and "bez terminu" in m["text"].lower() for m in tg.sent[-2:])
+
+            # plan miesięczny, ale admin daje dożywotni przyciskiem "Na zawsze"
+            bot._dispatch(msg(555, "/start", uid=555))
+            bot._dispatch(cb(555, "pay:paid:month", uid=555))
+            pid = db.pending_payments()[0]["id"]
+            bot._dispatch(cb(111, f"pay:forever:{pid}", uid=111))
+            u5 = db.get_user(555)
+            assert u5["activated"] == 1 and u5["activated_until"] == 0 and license_active(u5), u5
+
+            # plan dożywotni, a admin daje tylko "+30 dni" przyciskiem pay:month
+            bot._dispatch(msg(666, "/start", uid=666))
+            bot._dispatch(cb(666, "pay:paid:life", uid=666))
+            pid = db.pending_payments()[0]["id"]
+            bot._dispatch(cb(111, f"pay:month:{pid}", uid=111))
+            u6 = db.get_user(666)
+            left = u6["activated_until"] - int(time.time())
+            assert u6["activated"] == 1 and 29 * 86400 < left <= 30 * 86400 + 5, u6
+
             # /admin pokazuje płatności
             bot._dispatch(msg(111, "/admin", uid=111))
             assert "Płatności" in tg.last()["text"]
@@ -474,7 +542,8 @@ def test_payment_flow():
         (
             app_config.REQUIRE_LICENSE,
             app_config.ADMIN_IDS,
-            app_config.PRICE_LABEL,
+            app_config.PLAN_MONTH_LABEL,
+            app_config.PLAN_LIFETIME_LABEL,
             app_config.ACCESS_DAYS,
             app_config.CONTACT,
             app_config.PAYMENT_BLIK,
