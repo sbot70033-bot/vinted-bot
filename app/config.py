@@ -99,4 +99,17 @@ PAYMENT_BLIK = os.environ.get("PAYMENT_BLIK", "").strip()
 PAYMENT_RECEIVER = os.environ.get("PAYMENT_RECEIVER", "").strip()
 CONTACT = os.environ.get("CONTACT", "").strip()
 
+# Licencja serwerowa (wspólny serwer licencji — Cloudflare Worker, patrz worker/vintedbot_license/).
+# Gdy LICENSE_SERVER_URL jest ustawione, bot działa w trybie licencji przypisanej do instalacji:
+# kupujący robi /kod -> sprzedawca wydaje kod (/wydaj) -> kupujący wpisuje /aktywuj VNT-...
+LICENSE_SERVER_URL = os.environ.get("LICENSE_SERVER_URL", "").strip().rstrip("/")
+# Klucz publiczny Ed25519 serwera (base64url). Pusty = wbudowany DEFAULT_PUBLIC_KEY z app/license_server.py
+LICENSE_PUBLIC_KEY = os.environ.get("LICENSE_PUBLIC_KEY", "").strip()
+# Token administracyjny serwera — TYLKO w bocie sprzedawcy (do /wydaj i /licencje). Nigdy w paczce kupującego.
+LICENSE_ADMIN_TOKEN = os.environ.get("LICENSE_ADMIN_TOKEN", "").strip()
+# Po ilu godzinach bez połączenia z serwerem licencja przestaje działać (karencja offline)
+LICENSE_GRACE_HOURS = max(0, _int("LICENSE_GRACE_HOURS", 24))
+# Co ile sekund bot odświeża stan licencji na serwerze
+LICENSE_CHECK_INTERVAL = max(60, _int("LICENSE_CHECK_INTERVAL", 1800))
+
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").strip().upper()
