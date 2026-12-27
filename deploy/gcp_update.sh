@@ -7,7 +7,7 @@
 # Opcjonalnie: nadpisz ustawienia platnosci (zapisz a sie w /opt/vinted-bot/.env, .env jest zachowany miedzy aktualizacjami):
 #   gcloud compute ssh vinted-bot --zone=us-west1-b --quiet --command="sudo ACCESS_DAYS=30 PLAN_MONTH_LABEL='349,99 zł / 30 dni' PLAN_LIFETIME_LABEL='499,99 zł — na zawsze' PAYMENT_BLIK='+48 600 000 000' PAYMENT_RECEIVER='Jan Kowalski' CONTACT='@nick' bash -c 'curl -fsSL https://raw.githubusercontent.com/sbot70033-bot/vinted-bot/main/deploy/gcp_update.sh | bash'"
 #
-# Licencja serwerowa (opcjonalnie, patrz worker/vintedbot_license/README.md):
+# Licencja serwerowa (opcjonalnie, patrz gcp_license/README.md):
 #   LICENSE_SERVER_URL i LICENSE_ADMIN_TOKEN dopisz recznie w /opt/vinted-bot/.env
 #   (sekrety lepiej zostawic w .env niz w historii komend Cloud Shell).
 #
