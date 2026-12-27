@@ -7,7 +7,7 @@ import threading
 import time
 from typing import Any
 
-from . import config, vinted
+from . import config, license_server, vinted
 from .telegram_api import TelegramError
 from .vinted import BlockedError, VintedError, build_search_params, local_match, search_url
 
@@ -48,12 +48,20 @@ class Scanner(threading.Thread):
             if removed:
                 log.info("Pruned %d old rows from seen", removed)
 
+        # Licencja serwerowa (LICENSE_SERVER_URL): bez waznej licencji instalacji skaner nic nie sprawdza.
+        instance_ok = False
+        if config.REQUIRE_LICENSE and license_server.enabled():
+            instance_ok = license_server.instance_active(self.db)
+            if not instance_ok:
+                self.stop_event.wait(min(60.0, max(5.0, float(config.CYCLE_PAUSE))))
+                return
+
         cooldown = float(self.db.get_meta("cooldown_until", "0") or 0)
         if cooldown > now:
             self.stop_event.wait(min(cooldown - now, 15.0))
             return
 
-        f = self.db.next_due_filter(int(now))
+        f = self.db.next_due_filter(int(now), ignore_user_license=instance_ok)
         if not f:
             self.stop_event.wait(config.CYCLE_PAUSE)
             return
