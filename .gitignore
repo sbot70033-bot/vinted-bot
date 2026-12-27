@@ -1,11 +1,7 @@
 .env
 .venv/
+data/
+.secrets/
 __pycache__/
 *.pyc
-data/*.log
-data/*.lock
-data/*-wal
-data/*-shm
-sell/
-tests/
-tools/
+*.log
