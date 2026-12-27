@@ -8,7 +8,7 @@ import time
 from datetime import datetime
 from typing import Any, Callable
 
-from . import config, vinted
+from . import config, license_server, vinted
 from .db import license_active
 from .license import generate_key, normalize_key, verify_key
 from .telegram_api import TelegramAPI, TelegramError
@@ -61,7 +61,7 @@ def ago(ts: int | None) -> str:
     return f"{diff // 86400} dni temu"
 
 
-COMMANDS = "/f /nowy /filtry /usun /test /katalog /ustawienia /stop /wznow /status /kup /pomoc"
+COMMANDS = "/f /nowy /filtry /usun /test /katalog /ustawienia /stop /wznow /status /kup /aktywuj /pomoc"
 
 HELP_TEXT = (
     "ℹ️ <b>Pomoc</b>\n\n"
@@ -76,6 +76,8 @@ HELP_TEXT = (
     "• <code>/ustawienia</code> — domyślna częstotliwość, pauza powiadomień\n"
     "• <code>/stop</code> / <code>/wznow</code> — wstrzymaj / włącz powiadomienia\n"
     "• <code>/kup</code> — dostęp do bota: cena, płatność, aktywacja\n"
+    "• <code>/kod</code> — kod zgłoszenia do aktywacji licencji (wyślij go sprzedawcy)\n"
+    "• <code>/aktywuj KOD</code> — wpisz kod aktywacyjny od sprzedawcy (np. <code>VNT-XXXX-XXXX-XXXX</code>)\n"
     "• <code>/status</code> — stan filtrów, dostęp i limity Vinted\n"
     "• <code>/anuluj</code> — przerwij kreator\n\n"
     "<b>Jak to działa</b>\n"
@@ -98,6 +100,7 @@ class Bot:
         self.scanner = scanner
         self.wizard = Wizard(db, tg, notifier)
         self._me: dict[str, Any] | None = None
+        self._last_lic_refresh = 0.0
 
     # ------------------------------------------------------------------- loop
     def run(self) -> None:
@@ -108,6 +111,7 @@ class Bot:
         offset = int(self.db.get_meta("tg_offset", "0") or 0)
         log.info("Telegram polling started (bot @%s)", (self._me or {}).get("username"))
         while not self.scanner.stop_event.is_set():
+            self._maybe_refresh_license()
             try:
                 updates = self.tg.get_updates(offset, timeout=25)
             except TelegramError as exc:
@@ -149,14 +153,30 @@ class Bot:
             [btn("⚙️ Ustawienia", "menu:settings"), btn("ℹ️ Pomoc", "menu:help")],
         ]
         if config.REQUIRE_LICENSE:
-            if user is not None and license_active(user):
+            if user is not None and self._has_access(user):
                 rows.append([btn("💳 Mój dostęp / przedłuż", "menu:buy")])
             else:
                 rows.append([btn("💳 Kup dostęp", "menu:buy")])
         return kb(*rows)
 
+    # ------------------------------------------------------ licencja serwerowa
+    def _server_mode(self) -> bool:
+        """True = bot korzysta ze wspólnego serwera licencji (LICENSE_SERVER_URL)."""
+        return bool((config.LICENSE_SERVER_URL or "").strip())
+
+    def _instance_state(self) -> tuple[bool, dict[str, Any]]:
+        """Stan licencji tej instalacji bota (token Ed25519 podpisany przez serwer)."""
+        if not self._server_mode():
+            return False, {}
+        return license_server.active_state(self.db)
+
     def _has_access(self, user: dict[str, Any]) -> bool:
-        return (not config.REQUIRE_LICENSE) or license_active(user)
+        if not config.REQUIRE_LICENSE:
+            return True
+        if self._server_mode():
+            # Tryb serwerowy: licencja przypisana do instalacji bota RP — admin nie omija bramki.
+            return self._instance_state()[0]
+        return license_active(user)
 
     def _licensed(self, chat_id: int, user: dict[str, Any]) -> bool:
         """Bramka funkcji bota: bez waznego dostepu pokazuje oferte i zwraca False."""
@@ -164,6 +184,20 @@ class Bot:
             return True
         self._reply(chat_id, self._activation_text(chat_id, user), reply_markup=self._pay_kb())
         return False
+
+    def _maybe_refresh_license(self) -> None:
+        """Co LICENSE_CHECK_INTERVAL sekund dociąga z serwera świeży token i wykrywa wycofanie/wygasnięcie."""
+        if not (config.REQUIRE_LICENSE and self._server_mode()):
+            return
+        now = time.time()
+        if now - self._last_lic_refresh < max(30.0, float(config.LICENSE_CHECK_INTERVAL)):
+            return
+        self._last_lic_refresh = now
+        ok, info = license_server.refresh(self.db)
+        if ok:
+            log.info("Licence OK for instance %s (until=%s, days=%s)", license_server.instance_id(self.db)[:8], info.get("until"), info.get("days"))
+        else:
+            log.warning("Licence for instance %s not active: %s", license_server.instance_id(self.db)[:8], info.get("reason"))
 
     def _payment_methods_lines(self) -> list[str]:
         lines: list[str] = []
@@ -202,6 +236,19 @@ class Bot:
         lines += [
             "🔑 <b>Aktywacja</b>",
             "",
+        ]
+        if self._server_mode():
+            contact = f" ({esc(config.CONTACT)})" if config.CONTACT else ""
+            lines += [
+                "Aby korzystać z bota (filtry, alerty, /test), aktywuj licencję w 3 krokach:",
+                f"1. Wyślij tutaj <code>/kod</code> — bot poda Ci <b>kod zgłoszenia</b> (<code>VB-XXXX-XXXX</code>).",
+                f"2. Wyślij ten kod sprzedawcy{contact} — dostaniesz od niego <b>kod aktywacyjny</b> (<code>VNT-XXXX-XXXX-XXXX</code>).",
+                "3. Wpisz tutaj <code>/aktywuj VNT-XXXX-XXXX-XXXX</code> — bot odblokuje się od razu.",
+                "",
+                "Kod aktywacyjny jest <b>jednorazowy</b> i działa tylko w tej instalacji bota.",
+            ]
+            return "\n".join(lines)
+        lines += [
             "Aby korzystać z bota (filtry, alerty, /test), wykup dostęp.",
             "",
             "💳 <b>Cennik</b>",
@@ -218,6 +265,11 @@ class Bot:
         return "\n".join(lines)
 
     def _pay_kb(self) -> dict[str, Any]:
+        if self._server_mode():
+            return kb(
+                [btn("📨 Pobierz kod zgłoszenia", "pay:req")],
+                [btn("🔑 Mam kod aktywacyjny", "pay:key")],
+            )
         rows: list[list[dict[str, str]]] = []
         for p in self._plans():
             rows.append([btn(f"{p['icon']} {p['title']} — {p['label']}", f"pay:plan:{p['code']}")])
@@ -346,6 +398,17 @@ class Bot:
             "/anuluj": self.cmd_cancel,
             "/aktywuj": self.cmd_activate,
             "/activate": self.cmd_activate,
+            "/kod": self.cmd_request_code,
+            "/moj-kod": self.cmd_request_code,
+            "/request": self.cmd_request_code,
+            "/wydaj": self.cmd_issue,
+            "/issue": self.cmd_issue,
+            "/licencje": self.cmd_licences,
+            "/licenses": self.cmd_licences,
+            "/cofnij": self.cmd_license_revoke,
+            "/przywroc": self.cmd_license_restore,
+            "/blokuj": self.cmd_license_block,
+            "/odblokuj": self.cmd_license_unblock,
             "/kup": self.cmd_buy,
             "/oplata": self.cmd_buy,
             "/opłata": self.cmd_buy,
@@ -372,7 +435,7 @@ class Bot:
 
     # --------------------------------------------------------------- commands
     def cmd_start(self, arg: str, chat_id: int, user: dict[str, Any]) -> None:
-        if config.REQUIRE_LICENSE and not license_active(user):
+        if config.REQUIRE_LICENSE and not self._has_access(user):
             self._reply(chat_id, "👋 Cześć!\n\n" + self._activation_text(chat_id, user), reply_markup=self._pay_kb())
             return
         name = esc(user.get("first_name") or "cześć")
@@ -669,7 +732,21 @@ class Bot:
             lines.append("✅ Vinted: brak ograniczeń")
         lines.append(f"⚙️ Minimalny odstęp zapytań: {config.MIN_REQUEST_GAP:.0f} s, domyślnie co {int(u.get('interval') or config.DEFAULT_INTERVAL)} s")
         if config.REQUIRE_LICENSE:
-            if u.get("is_admin"):
+            if self._server_mode():
+                ok, info = self._instance_state()
+                if ok:
+                    until = int(info.get("until") or 0)
+                    lines.append(f"🔑 Licencja: aktywna {'do ' + fmt_date(until) if until else 'bezterminowa (na zawsze)'}")
+                else:
+                    reason = str((info or {}).get("reason") or "none")
+                    label = {
+                        "expired": "wygasła",
+                        "revoked": "wycofana",
+                        "blocked": "zablokowana",
+                        "stale": "brak połączenia z serwerem",
+                    }.get(reason, "nieaktywna")
+                    lines.append(f"🔑 Licencja: {label} — aktywuj: /kod")
+            elif u.get("is_admin"):
                 lines.append("🔑 Dostęp: admin (bez limitu)")
             elif license_active(u):
                 until = int(u.get("activated_until") or 0)
@@ -685,6 +762,19 @@ class Bot:
         """/kup (i przycisk „Kup dostęp”) — cena, sposoby płatności, aktywacja."""
         if not config.REQUIRE_LICENSE:
             self._reply(chat_id, "✅ Dostęp do bota jest teraz darmowy — nic nie musisz płacić. Miłego korzystania! /nowy")
+            return
+        if self._server_mode():
+            ok, info = self._instance_state()
+            if ok:
+                until = int(info.get("until") or 0)
+                status = f"do <b>{fmt_date(until)}</b>" if until else "<b>bez terminu (na zawsze)</b>"
+                self._reply(
+                    chat_id,
+                    f"✅ <b>Licencja tego bota jest aktywna</b> ({status}).\n\n" + self._activation_text(chat_id, None),
+                    reply_markup=self._pay_kb(),
+                )
+            else:
+                self._reply(chat_id, self._activation_text(chat_id, user), reply_markup=self._pay_kb())
             return
         if license_active(user):
             until = int(user.get("activated_until") or 0)
@@ -865,9 +955,68 @@ class Bot:
             rows.extend(rows_p)
         self._reply(chat_id, "\n".join(lines), reply_markup=kb(*rows))
 
+    # --------------------------------------------------- licencja: kod zgłoszenia
+    def cmd_request_code(self, arg: str, chat_id: int, user: dict[str, Any]) -> None:
+        """/kod — kupujący dostaje kod zgłoszenia (VB-XXXX-XXXX) do przekazania sprzedawcy."""
+        if not config.REQUIRE_LICENSE:
+            self._reply(chat_id, "✅ Ten bot nie wymaga licencji — wszystko działa od razu. Wpisz /nowy, aby dodać filtr.")
+            return
+        if not self._server_mode():
+            self._reply(
+                chat_id,
+                "ℹ️ Ten bot nie korzysta z serwera licencji. Aktywacja odbywa się kluczem: "
+                "<code>/aktywuj KLUCZ</code>.\nNie masz klucza? Wpisz /kup.",
+                reply_markup=None if self._has_access(user) else self._pay_kb(),
+            )
+            return
+        ok, info = self._instance_state()
+        if ok:
+            until = int((info or {}).get("until") or 0)
+            status = f"do <b>{fmt_date(until)}</b>" if until else "<b>bez terminu (na zawsze)</b>"
+            self._reply(chat_id, f"✅ Licencja tego bota jest już aktywna ({status}).")
+            return
+        res = license_server.request_code(self.db, chat_id, user.get("username"))
+        if not res.get("ok"):
+            self._reply(chat_id, "❌ Nie udało się pobrać kodu zgłoszenia — serwer licencji nie odpowiada. Spróbuj za chwilę: /kod")
+            return
+        code = str(res.get("code") or "")
+        exp = int(res.get("expires_at") or 0)
+        contact = f" ({esc(config.CONTACT)})" if config.CONTACT else ""
+        lines = [
+            "📨 <b>Twój kod zgłoszenia</b>",
+            "",
+            f"<code>{esc(code)}</code>",
+            "",
+            f"1. Skopiuj kod i wyślij go sprzedawcy{contact}.",
+            "2. Dostaniesz od niego <b>kod aktywacyjny</b> (<code>VNT-XXXX-XXXX-XXXX</code>).",
+            "3. Wpisz tutaj: <code>/aktywuj VNT-XXXX-XXXX-XXXX</code>",
+        ]
+        if exp:
+            lines += ["", f"Kod jest ważny do <b>{fmt_date(exp)}</b>. Zgubiony kod odzyskasz ponownie komendą /kod."]
+        self._reply(chat_id, "\n".join(lines))
+
+    # --------------------------------------------------- licencja: aktywacja kodu
     def cmd_activate(self, arg: str, chat_id: int, user: dict[str, Any]) -> None:
         if not config.REQUIRE_LICENSE:
             self._reply(chat_id, "Ten bot nie wymaga aktywacji — wszystko działa od razu 🙂")
+            return
+        if self._server_mode():
+            ok, info = self._instance_state()
+            if ok:
+                until = int((info or {}).get("until") or 0)
+                status = f"do <b>{fmt_date(until)}</b>" if until else "<b>bez terminu (na zawsze)</b>"
+                self._reply(chat_id, f"✅ Licencja tego bota jest już aktywna ({status}).")
+                return
+            code = license_server.normalize_activation_code(arg)
+            if not code:
+                self._reply(
+                    chat_id,
+                    "Użycie: <code>/aktywuj VNT-XXXX-XXXX-XXXX</code>\n\n"
+                    "Nie masz kodu? Wyślij <code>/kod</code> — dostaniesz kod zgłoszenia do przekazania sprzedawcy.",
+                    reply_markup=self._pay_kb(),
+                )
+                return
+            self._activate_server_code(code, chat_id, user)
             return
         if license_active(user) and not user.get("is_admin"):
             self._reply(chat_id, "✅ Twoja licencja jest już aktywna.")
@@ -885,6 +1034,186 @@ class Bot:
         fresh = self.db.get_user(chat_id) or user
         self._reply(chat_id, "🎉 Licencja aktywna! Możesz tworzyć filtry: /nowy", reply_markup=self._menu(fresh))
 
+    @staticmethod
+    def _server_error_text(res: dict[str, Any]) -> str:
+        err = str(res.get("error") or "server")
+        msgs = {
+            "used": "❌ Ten kod został już wykorzystany. Każdy kod jest jednorazowy — poproś sprzedawcę o nowy.",
+            "wrong_instance": "❌ Ten kod wydano dla innej instalacji bota. Wyślij tutaj <code>/kod</code> i poproś o kod dla tego bota.",
+            "wrong_user": "❌ Ten kod wydano dla innego konta Telegram. Kod musi wpisać konto, które wysłało <code>/kod</code>.",
+            "expired": "❌ Ten kod wygasł. Wyślij <code>/kod</code> i poproś sprzedawcę o nowy.",
+            "blocked": "⛔️ Ta instalacja bota jest zablokowana (zbyt wiele błędnych kodów albo decyzja sprzedawcy). Napisz do sprzedawcy.",
+            "bad_code": "❌ Nieprawidłowy kod. Sprawdź, czy przepisałeś cały kod <code>VNT-XXXX-XXXX-XXXX</code>.",
+            "network": "❌ Nie mogę połączyć się z serwerem licencji. Sprawdź internet i spróbuj za chwilę.",
+            "bad_token": "❌ Serwer przysłał nieprawidłowy token licencji. Spróbuj ponownie za chwilę.",
+            "token_key": "❌ Serwer licencji nie ma ustawionego klucza podpisującego (TOKEN_KEY). Zgłoś to sprzedawcy.",
+        }
+        out = msgs.get(err, f"❌ Nie udało się aktywować kodu (błąd: {esc(err)}).")
+        left = res.get("attempts_left")
+        if left is not None and err in ("bad_code", "wrong_instance", "wrong_user"):
+            out += f"\nPozostało prób: <b>{int(left)}</b>."
+        return out
+
+    def _activate_server_code(self, code: str, chat_id: int, user: dict[str, Any]) -> None:
+        res = license_server.activate(self.db, code, chat_id, user.get("username"))
+        if not res.get("ok"):
+            self._reply(chat_id, self._server_error_text(res))
+            return
+        payload = res.get("payload") or {}
+        until = int(payload.get("until") or res.get("until") or 0)
+        days = int(payload.get("days") or res.get("days") or 0)
+        if until:
+            what = f"Licencja aktywna do <b>{fmt_date(until)}</b>" + (f" ({days} dni)." if days else ".")
+        else:
+            what = "Licencja aktywna <b>bezterminowo (na zawsze)</b>."
+        log.info("Instance %s licensed by user %s (days=%s, until=%s)", license_server.instance_id(self.db)[:8], chat_id, days, until)
+        fresh = self.db.get_user(chat_id) or user
+        self._reply(chat_id, f"🎉 <b>Licencja aktywna!</b> {what}\n\nMożesz tworzyć filtry: /nowy", reply_markup=self._menu(fresh))
+
+    # --------------------------------------------------- licencja: narzędzia sprzedawcy
+    def _require_license_admin(self, chat_id: int, user: dict[str, Any]) -> bool:
+        if not user.get("is_admin"):
+            self._reply(chat_id, "Brak dostępu.")
+            return False
+        if not self._server_mode():
+            self._reply(chat_id, "Serwer licencji nie jest skonfigurowany (<code>LICENSE_SERVER_URL</code>). Klucze offline: /klucz.")
+            return False
+        if not license_server.admin_configured():
+            self._reply(chat_id, "Brak <code>LICENSE_ADMIN_TOKEN</code> w .env — bez niego bot nie może wydawać kodów przez serwer.")
+            return False
+        return True
+
+    def cmd_issue(self, arg: str, chat_id: int, user: dict[str, Any]) -> None:
+        """/wydaj VB-XXXX-XXXX [dni] (admin) — kod aktywacyjny VNT-... dla zgłoszenia kupującego."""
+        if not self._require_license_admin(chat_id, user):
+            return
+        parts = (arg or "").split()
+        if not parts:
+            self._reply(
+                chat_id,
+                f"Użycie: <code>/wydaj VB-XXXX-XXXX [dni]</code>\n\n"
+                f"Bez liczby dni = <b>{config.ACCESS_DAYS} dni</b> (plan miesięczny), <code>0</code> = <b>na zawsze</b> (plan dożywotni).\n"
+                "Kod zgłoszenia (VB-...) dostaje kupujący w bocie komendą /kod.",
+            )
+            return
+        req = license_server.normalize_request_code(parts[0])
+        if not req:
+            self._reply(chat_id, "❌ Zły kod zgłoszenia. Format: <code>VB-XXXX-XXXX</code>.")
+            return
+        days = int(config.ACCESS_DAYS)
+        if len(parts) > 1 and parts[1].isdigit():
+            days = max(0, int(parts[1]))
+        res = license_server.admin_issue(req, days)
+        if not res.get("ok"):
+            err = str(res.get("error") or "server")
+            msg = {
+                "bad_request": "❌ Nie znam takiego kodu zgłoszenia (może wygasł — kupujący niech wyśle /kod ponownie).",
+                "expired": "❌ Kod zgłoszenia wygasł — kupujący niech wyśle /kod ponownie.",
+                "bad_request_code": "❌ Zły kod zgłoszenia. Format: <code>VB-XXXX-XXXX</code>.",
+                "network": "❌ Brak połączenia z serwerem licencji.",
+            }.get(err, f"❌ Błąd serwera: {esc(err)}")
+            self._reply(chat_id, msg)
+            return
+        code = str(res.get("code") or "")
+        who = f"@{esc(res.get('username'))}" if res.get("username") else f"ID <code>{esc(res.get('tg_id'))}</code>"
+        what = f"<b>{days} dni</b>" if days > 0 else "<b>bezterminowo (na zawsze)</b>"
+        exp = int(res.get("expires_at") or 0)
+        lines = [
+            f"🔑 <b>Kod aktywacyjny</b> dla {who}",
+            "",
+            f"<code>{esc(code)}</code>",
+            "",
+            f"Plan: {what}" + (f" · kod ważny do {fmt_date(exp)}" if exp else ""),
+            "",
+            "Wyślij ten kod kupującemu — wpisze go w bocie: "
+            f"<code>/aktywuj {esc(code)}</code>",
+            "Kod jest <b>jednorazowy</b> i działa tylko w instalacji bota, z której przyszło zgłoszenie.",
+        ]
+        self._reply(chat_id, "\n".join(lines))
+
+    def cmd_licences(self, arg: str, chat_id: int, user: dict[str, Any]) -> None:
+        """/licencje (admin) — licencje i zgłoszenia z serwera."""
+        if not self._require_license_admin(chat_id, user):
+            return
+        data = license_server.admin_list()
+        if not data.get("ok"):
+            self._reply(chat_id, "❌ Nie udało się pobrać listy z serwera licencji.")
+            return
+        lic = data.get("lic") or {}
+        req = data.get("req") or {}
+        revoked = data.get("revoked") or {}
+        blocked = data.get("blocked") or {}
+        now_ts = int(time.time())
+        lines = [f"📋 <b>Licencje (serwer)</b> — aktywne: {len(lic)} · zgłoszenia: {len(req)} · wycofane: {len(revoked)} · zablokowane: {len(blocked)}", ""]
+        if lic:
+            lines.append("<b>Aktywne licencje</b>")
+            for inst, rec in sorted(lic.items(), key=lambda kv: int((kv[1] or {}).get("activated_ts") or 0), reverse=True)[:30]:
+                until = int(rec.get("until") or 0)
+                left = f"do {fmt_date(until)}" if until else "na zawsze"
+                state = ""
+                if inst in revoked:
+                    state = " · ⛔️ WYCOFANA"
+                elif inst in blocked:
+                    state = " · ⛔️ ZABLOKOWANA"
+                elif until and until <= now_ts:
+                    state = " · ⌛️ WYGASŁA"
+                uname = f"@{esc(rec.get('username'))}" if rec.get("username") else f"ID {rec.get('tg_id')}"
+                days = int(rec.get("days") or 0)
+                lines.append(f"• <code>{inst}</code>\n  {uname} · {left}" + (f" ({days} dni)" if days else "") + state)
+            lines.append("")
+        if req:
+            lines.append("<b>Zgłoszenia (kody VB-...)</b>")
+            items = sorted(req.items(), key=lambda kv: int((kv[1] or {}).get("created_ts") or 0), reverse=True)[:30]
+            for code, rec in items:
+                exp = int(rec.get("expires_ts") or 0)
+                uname = f"@{esc(rec.get('username'))}" if rec.get("username") else f"ID {rec.get('tg_id')}"
+                if exp and exp <= now_ts:
+                    state = "wygasło"
+                elif rec.get("issued_code"):
+                    state = f"wydany kod (dzień: {int(rec.get('issued_days') or 0) or 'na zawsze'})"
+                else:
+                    state = "czeka na /wydaj"
+                lines.append(f"• <code>{code}</code> — {uname} · {state}")
+            lines.append("")
+        if revoked:
+            lines.append("<b>Wycofane</b>: " + ", ".join(f"<code>{esc(k)}</code>" for k in list(revoked)[:20]))
+        if blocked:
+            lines.append("<b>Zablokowane</b>: " + ", ".join(f"<code>{esc(k)}</code>" for k in list(blocked)[:20]))
+        lines.append("\nAkcje: <code>/cofnij INSTANCE</code> · <code>/przywroc INSTANCE</code> · <code>/blokuj INSTANCE</code> · <code>/odblokuj INSTANCE</code>")
+        self._reply(chat_id, "\n".join(lines).strip())
+
+    def _license_admin_action(self, action: str, arg: str, chat_id: int, user: dict[str, Any]) -> None:
+        if not self._require_license_admin(chat_id, user):
+            return
+        inst = license_server.normalize_instance(arg)
+        if not inst:
+            cmd_name = {"revoke": "cofnij", "restore": "przywroc", "block": "blokuj", "unblock": "odblokuj"}[action]
+            self._reply(chat_id, f"Użycie: <code>/{cmd_name} INSTANCE</code>\n\nINSTANCE (32 znaki hex) znajdziesz w /licencje.")
+            return
+        res = license_server.admin_action(action, inst)
+        if not res.get("ok"):
+            self._reply(chat_id, "❌ Nie udało się wykonać akcji na serwerze licencji.")
+            return
+        done = {
+            "revoke": "⛔️ Licencja wycofana",
+            "restore": "✅ Licencja przywrócona",
+            "block": "⛔️ Instalacja zablokowana",
+            "unblock": "✅ Instalacja odblokowana",
+        }[action]
+        self._reply(chat_id, f"{done}: <code>{inst}</code>")
+
+    def cmd_license_revoke(self, arg: str, chat_id: int, user: dict[str, Any]) -> None:
+        self._license_admin_action("revoke", arg, chat_id, user)
+
+    def cmd_license_restore(self, arg: str, chat_id: int, user: dict[str, Any]) -> None:
+        self._license_admin_action("restore", arg, chat_id, user)
+
+    def cmd_license_block(self, arg: str, chat_id: int, user: dict[str, Any]) -> None:
+        self._license_admin_action("block", arg, chat_id, user)
+
+    def cmd_license_unblock(self, arg: str, chat_id: int, user: dict[str, Any]) -> None:
+        self._license_admin_action("unblock", arg, chat_id, user)
+
     def cmd_admin(self, arg: str, chat_id: int, user: dict[str, Any]) -> None:
         if not user.get("is_admin"):
             self._reply(chat_id, "Brak dostępu.")
@@ -901,7 +1230,8 @@ class Bot:
             f"Płatności: oczekujące {s['pending_payments']}, opłacone {s['paid_payments']}\n"
             f"Przerwa Vinted: {int(cooldown)} s\n"
             f"Minimalny odstęp zapytań: {config.MIN_REQUEST_GAP:.0f} s\n\n"
-            "Płatny dostęp: /platnosci · /klucz [ile] [notatka] · /nadaj ID [dni] · /odbierz ID",
+            "Płatny dostęp: /platnosci · /klucz [ile] [notatka] · /nadaj ID [dni] · /odbierz ID\n"
+            "Licencje serwerowe: /wydaj VB-XXXX-XXXX [dni] · /licencje · /cofnij INSTANCE · /przywroc INSTANCE",
         )
 
     # -------------------------------------------------------------- callbacks
@@ -938,9 +1268,21 @@ class Bot:
                 ack = "Wybierz plan"
             elif data.startswith("pay:paid:"):
                 ack = self._payment_request(chat_id, user, data.split(":", 2)[2])
+            elif data == "pay:req":
+                self.cmd_request_code("", chat_id, user)
+                ack = "Kod zgłoszenia"
             elif data == "pay:key":
-                self._reply(chat_id, "🔑 Wyślij teraz wiadomość: <code>/aktywuj TWÓJ-KLUCZ</code>")
-                ack = "Wyślij klucz"
+                if self._server_mode():
+                    self._reply(
+                        chat_id,
+                        "🔑 Masz kod od sprzedawcy? Wyślij: <code>/aktywuj VNT-XXXX-XXXX-XXXX</code>\n\n"
+                        "Nie masz jeszcze kodu? Wyślij <code>/kod</code>, skopiuj kod zgłoszenia i wyślij go sprzedawcy.",
+                        reply_markup=self._pay_kb(),
+                    )
+                    ack = "Podaj kod"
+                else:
+                    self._reply(chat_id, "🔑 Wyślij teraz wiadomość: <code>/aktywuj TWÓJ-KLUCZ</code>")
+                    ack = "Wyślij klucz"
             elif data.startswith("pay:"):
                 parts = data.split(":")
                 pid = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
