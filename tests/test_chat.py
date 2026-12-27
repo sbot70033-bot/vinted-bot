@@ -3,6 +3,7 @@ against fake Telegram API and fake Vinted client. Run: python tests/test_chat.py
 """
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import time
@@ -13,6 +14,7 @@ sys.path.insert(0, str(ROOT))
 
 import app.config as app_config  # noqa: E402
 from app import license as lic  # noqa: E402
+from app import license_server as ls  # noqa: E402
 from app.db import DB, license_active  # noqa: E402
 from app.notifier import Notifier  # noqa: E402
 from app.scanner import Scanner  # noqa: E402
@@ -549,6 +551,370 @@ def test_payment_flow():
             app_config.PAYMENT_BLIK,
             app_config.PAYMENT_URL,
         ) = old
+
+
+# ---------------------------------------------------------------------------
+#  Licencja serwerowa: /kod -> sprzedawca /wydaj -> /aktywuj VNT-...
+#  (odpowiednik chmurowego Workera z worker/vintedbot_license/worker.js w pamięci)
+# ---------------------------------------------------------------------------
+class FakeLicServer:
+    def __init__(self, seed: bytes, admin_token: str = "sekret-admina"):
+        import secrets as _secrets
+
+        self.seed = seed
+        self.admin_token = admin_token
+        self.requests: dict[str, dict] = {}   # VB-... -> rekord zgłoszenia
+        self.by_idx: dict[tuple[str, int], str] = {}
+        self.codes: dict[str, dict] = {}      # VNT-... -> rekord kodu
+        self.lic: dict[str, dict] = {}        # instance -> licencja
+        self.revoked: set[str] = set()
+        self.blocked: set[str] = set()
+        self._secrets = _secrets
+
+    def now(self) -> int:
+        return int(time.time())
+
+    def _rand(self, n: int) -> str:
+        return "".join(self._secrets.choice(ls.ALPHABET) for _ in range(n))
+
+    def token(self, inst: str, tg: int, days: int, until: int) -> str:
+        now = self.now()
+        payload = {"v": 1, "app": "vintedbot", "inst": inst, "tg": int(tg), "days": int(days), "until": int(until), "iat": now, "exp": now + 3600, "n": self._secrets.token_hex(8)}
+        body = ls.b64u_encode(json.dumps(payload, separators=(",", ":")).encode())
+        return body + "." + ls.b64u_encode(ls.ed25519_sign(self.seed, body.encode("ascii")))
+
+    def post(self, path, payload, admin=False, timeout=8.0):
+        if path.startswith("/api/admin/") and not admin:
+            return {"ok": False, "error": "zły admin_token"}
+        if path == "/api/request":
+            inst, tg = payload["instance"], int(payload["tg_id"])
+            code = self.by_idx.get((inst, tg))
+            rec = self.requests.get(code) if code else None
+            if not rec or rec["expires_ts"] <= self.now():
+                code = f"VB-{self._rand(4)}-{self._rand(4)}"
+                rec = {"instance": inst, "tg_id": tg, "username": payload.get("username") or "", "expires_ts": self.now() + 7 * 86400, "issued_code": ""}
+                self.requests[code] = rec
+                self.by_idx[(inst, tg)] = code
+            return {"ok": True, "code": code, "expires_at": rec["expires_ts"], "issued": bool(rec["issued_code"])}
+        if path == "/api/activate":
+            inst, tg = payload["instance"], int(payload["tg_id"])
+            code = ls.normalize_activation_code(payload.get("code"))
+            if inst in self.blocked:
+                return {"ok": False, "error": "blocked", "attempts_left": 0}
+            rec = self.codes.get(code)
+            if not rec:
+                return {"ok": False, "error": "bad_code", "attempts_left": 9}
+            if rec.get("used_ts"):
+                return {"ok": False, "error": "used", "used_at": rec["used_at"]}
+            if rec["expires_ts"] <= self.now():
+                return {"ok": False, "error": "expired"}
+            if rec["instance"] != inst:
+                return {"ok": False, "error": "wrong_instance", "attempts_left": 9}
+            if int(rec["tg_id"]) != tg:
+                return {"ok": False, "error": "wrong_user", "attempts_left": 9}
+            rec["used_ts"] = self.now()
+            rec["used_at"] = "teraz"
+            days = int(rec["days"])
+            old = self.lic.get(inst) or {}
+            now = self.now()
+            until = 0
+            if days > 0:
+                base = max(now, int(old.get("until") or 0))
+                until = base + days * 86400
+            self.lic[inst] = {"tg_id": tg, "days": days, "until": until, "username": rec.get("username") or "", "activated_ts": now}
+            return {"ok": True, "token": self.token(inst, tg, days, until), "until": until, "days": days, "instance": inst, "activated_at": "teraz"}
+        if path == "/api/status":
+            inst = payload["instance"]
+            if inst in self.blocked:
+                return {"ok": True, "active": False, "reason": "blocked"}
+            if inst in self.revoked:
+                return {"ok": True, "active": False, "reason": "revoked"}
+            lic = self.lic.get(inst)
+            if not lic:
+                return {"ok": True, "active": False, "reason": "none"}
+            if lic["until"] and self.now() >= lic["until"]:
+                return {"ok": True, "active": False, "reason": "expired", "until": lic["until"], "days": lic["days"]}
+            return {"ok": True, "active": True, "token": self.token(inst, lic["tg_id"], lic["days"], lic["until"]), "until": lic["until"], "days": lic["days"]}
+        if path == "/api/admin/issue":
+            req = ls.normalize_request_code(payload.get("req"))
+            rec = self.requests.get(req) if req else None
+            if not rec:
+                return {"ok": False, "error": "bad_request"}
+            if rec["expires_ts"] <= self.now():
+                return {"ok": False, "error": "expired"}
+            old = rec.get("issued_code")
+            if old and old in self.codes and not self.codes[old].get("used_ts"):
+                self.codes.pop(old, None)
+            code = f"VNT-{self._rand(4)}-{self._rand(4)}-{self._rand(4)}"
+            days = int(payload.get("days") or 0)
+            self.codes[code] = {"req": req, "instance": rec["instance"], "tg_id": rec["tg_id"], "username": rec["username"], "days": days, "expires_ts": self.now() + 7 * 86400}
+            rec["issued_code"] = code
+            rec["issued_days"] = days
+            return {"ok": True, "code": code, "req": req, "instance": rec["instance"], "tg_id": rec["tg_id"], "username": rec["username"], "days": days, "expires_at": self.codes[code]["expires_ts"]}
+        if path.startswith("/api/admin/"):
+            action = path.rsplit("/", 1)[1]
+            inst = ls.normalize_instance(payload.get("instance"))
+            if not inst:
+                return {"ok": False, "error": "bad_instance"}
+            if action == "revoke":
+                self.revoked.add(inst)
+                return {"ok": True}
+            if action == "restore":
+                self.revoked.discard(inst)
+                return {"ok": True}
+            if action == "block":
+                self.blocked.add(inst)
+                return {"ok": True}
+            if action == "unblock":
+                self.blocked.discard(inst)
+                return {"ok": True}
+        return {"ok": False, "error": "not_found"}
+
+    def get(self, path, admin=False, timeout=8.0):
+        if path != "/api/admin/list" or not admin:
+            return {"ok": False, "error": "not_found"}
+        return {
+            "ok": True,
+            "lic": {k: {"tg_id": v["tg_id"], "days": v["days"], "until": v["until"], "username": v.get("username") or "", "activated_ts": v.get("activated_ts") or self.now()} for k, v in self.lic.items()},
+            "req": {k: dict(v) for k, v in self.requests.items()},
+            "revoked": {k: {} for k in self.revoked},
+            "blocked": {k: {} for k in self.blocked},
+        }
+
+
+def test_server_license_flow():
+    import re
+
+    names = (
+        "REQUIRE_LICENSE",
+        "ADMIN_IDS",
+        "ACCESS_DAYS",
+        "CONTACT",
+        "LICENSE_SERVER_URL",
+        "LICENSE_PUBLIC_KEY",
+        "LICENSE_ADMIN_TOKEN",
+        "LICENSE_GRACE_HOURS",
+        "LICENSE_CHECK_INTERVAL",
+    )
+    old = tuple(getattr(app_config, n) for n in names)
+    orig_post, orig_get = ls._post, ls._get
+    seed = ls.new_seed()
+    srv = FakeLicServer(seed)
+    app_config.REQUIRE_LICENSE = True
+    app_config.ADMIN_IDS = {111}
+    app_config.ACCESS_DAYS = 30
+    app_config.CONTACT = "@sprzedawca"
+    app_config.LICENSE_SERVER_URL = "https://vintedbot-license.example.workers.dev"
+    app_config.LICENSE_PUBLIC_KEY = ls.b64u_encode(ls.ed25519_public_from_seed(seed))
+    app_config.LICENSE_ADMIN_TOKEN = srv.admin_token
+    app_config.LICENSE_GRACE_HOURS = 24
+    app_config.LICENSE_CHECK_INTERVAL = 1800
+    ls._post, ls._get = srv.post, srv.get
+    try:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as tmp2:
+            bot, db, tg, sc = make_bot(Path(tmp), require_license=True)
+            bot2, db2, tg2, sc2 = make_bot(Path(tmp2), require_license=True)
+            inst1 = ls.instance_id(db)
+            inst2 = ls.instance_id(db2)
+            assert inst1 != inst2
+
+            # 1. nowy kupujący: /start pokazuje aktywację przez /kod (bez cennika i przycisków płatności)
+            bot._dispatch(msg(222, "/start", uid=222))
+            txt = tg.last()["text"]
+            assert "Aktywacja" in txt and "/kod" in txt and "jednorazowy" in txt and "VNT-XXXX-XXXX-XXXX" in txt, txt
+            assert "349,99" not in txt and "@sprzedawca" in txt, txt
+            datas = _btn_datas(tg.last()["markup"])
+            assert "pay:req" in datas and "pay:key" in datas and "pay:plan:month" not in datas, datas
+            # bez licencji nie da się dodać filtru
+            bot._dispatch(msg(222, "/nowy", uid=222))
+            assert "Aktywacja" in tg.last()["text"] and db.get_wizard(222) is None
+            # przycisk "Pobierz kod zgłoszenia" działa jak /kod
+            bot._dispatch(cb(222, "pay:req", uid=222))
+            req1 = re.search(r"VB-[A-Z2-9]{4}-[A-Z2-9]{4}", tg.last()["text"])
+            assert req1, tg.last()["text"]
+            req1 = req1.group(0)
+            assert "wyślij go sprzedawcy" in tg.last()["text"] and "@sprzedawca" in tg.last()["text"]
+            # drugie /kod zwraca ten sam kod zgłoszenia
+            bot._dispatch(msg(222, "/kod", uid=222))
+            assert req1 in tg.last()["text"]
+            bot._dispatch(cb(222, "pay:key", uid=222))
+            assert "/aktywuj VNT-XXXX-XXXX-XXXX" in tg.last()["text"]
+
+            # 2. zły format kodu aktywacyjnego -> podpowiedź, bez zużywania prób
+            bot._dispatch(msg(222, "/aktywuj VNT-BAD-KEY", uid=222))
+            assert "Użycie" in tg.last()["text"] and "/kod" in tg.last()["text"]
+
+            # 3. tylko admin wydaje kod; zły kod zgłoszenia -> czytelny błąd
+            bot._dispatch(msg(222, f"/wydaj {req1}", uid=222))
+            assert "Brak dostępu" in tg.last()["text"]
+            bot._dispatch(msg(111, "/wydaj VB-AAAA-AAAA", uid=111))
+            assert "Nie znam takiego kodu zgłoszenia" in tg.last()["text"]
+            bot._dispatch(msg(111, "/wydaj", uid=111))
+            assert "Użycie" in tg.last()["text"] and "0</code> = <b>na zawsze" in tg.last()["text"]
+
+            # admin wydaje kod (bez dni = ACCESS_DAYS = 30)
+            bot._dispatch(msg(111, f"/wydaj {req1}", uid=111))
+            txt = tg.last()["text"]
+            m = re.search(r"VNT-[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}", txt)
+            assert m, txt
+            code1 = m.group(0)
+            assert "30 dni" in txt and "<code>222</code>" in txt and "jednorazowy" in txt, txt
+
+            # 4. kod przypisany do konta, które zrobiło /kod — inne konto na tej samej instalacji odpada
+            bot._dispatch(msg(333, f"/aktywuj {code1}", uid=333))
+            assert "innego konta Telegram" in tg.last()["text"] and "Pozostało prób: <b>9</b>" in tg.last()["text"], tg.last()["text"]
+            assert not ls.instance_active(db)
+
+            # 5. kod przypisany do instalacji — inna instalacja (bot2) odpada
+            bot2._dispatch(msg(444, "/kod", uid=444))
+            req2 = re.search(r"VB-[A-Z2-9]{4}-[A-Z2-9]{4}", tg2.last()["text"]).group(0)
+            assert (req2, inst2) not in srv.by_idx or srv.by_idx[(inst2, 444)] == req2
+            bot._dispatch(msg(111, f"/wydaj {req2} 0", uid=111))
+            code2 = re.search(r"VNT-[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}", tg.last()["text"]).group(0)
+            assert "na zawsze" in tg.last()["text"]
+            bot._dispatch(msg(222, f"/aktywuj {code2}", uid=222))
+            assert "innej instalacji bota" in tg.last()["text"], tg.last()["text"]
+            assert not ls.instance_active(db) and not ls.instance_active(db2)
+
+            # 6. właściwa instalacja + właściwe konto -> sukces; plan dożywotni (0 dni)
+            bot2._dispatch(msg(444, f"/aktywuj {code2}", uid=444))
+            assert "Licencja aktywna" in tg2.last()["text"] and "bezterminowo" in tg2.last()["text"], tg2.last()["text"]
+            assert ls.instance_active(db2) and srv.lic[inst2]["until"] == 0
+            # drugie wpisanie tego samego kodu (nawet w innej instalacji) -> "wykorzystany"
+            bot._dispatch(msg(222, f"/aktywuj {code2}", uid=222))
+            assert "został już wykorzystany" in tg.last()["text"], tg.last()["text"]
+            bot2._dispatch(msg(444, f"/aktywuj {code2}", uid=444))
+            assert "już aktywna" in tg2.last()["text"]
+
+            # 7. aktywacja kodu miesięcznego na instalacji 1 (kod ważny 7 dni, licencja 30 dni)
+            bot._dispatch(msg(222, f"/aktywuj {code1}", uid=222))
+            txt = tg.last()["text"]
+            assert "Licencja aktywna" in txt and "do <b>" in txt and "30 dni" in txt, txt
+            assert ls.instance_active(db) and srv.lic[inst1]["days"] == 30
+            until1 = srv.lic[inst1]["until"]
+            assert time.time() + 29 * 86400 < until1 <= time.time() + 30 * 86400 + 5
+            # ponowne wpisanie -> "już aktywna"
+            bot._dispatch(msg(222, f"/aktywuj {code1}", uid=222))
+            assert "już aktywna" in tg.last()["text"]
+
+            # 8. licencja należy do instalacji: każdy użytkownik tego bota ma dostęp (także bez lokalnej aktywacji)
+            bot._dispatch(msg(222, "/nowy", uid=222))
+            assert "Czego szukać" in tg.last()["text"]
+            bot._dispatch(msg(222, "/anuluj", uid=222))
+            bot._dispatch(msg(555, "/f nike bluza | 20-80", uid=555))
+            assert "zapisany" in tg.last()["text"], tg.last()["text"]
+            assert db.get_user(555)["activated"] == 0  # bez lokalnej aktywacji — licencja jest na instalację
+            fid = db.get_filters(555)[0]["id"]
+            # skaner: filtr użytkownika bez lokalnej aktywacji jest sprawdzany, gdy licencja instalacji jest ważna
+            assert db.next_due_filter(int(time.time()) + 5) is None
+            assert db.next_due_filter(int(time.time()) + 5, ignore_user_license=True) is not None
+            sc._cycle()
+            assert db.get_filter(fid)["last_run_at"] is not None
+            # /status pokazuje licencję
+            bot._dispatch(msg(555, "/status", uid=555))
+            assert "Licencja: aktywna do" in tg.last()["text"], tg.last()["text"]
+            # /kup pokazuje aktywną licencję
+            bot._dispatch(msg(222, "/kup", uid=222))
+            assert "Licencja tego bota jest aktywna" in tg.last()["text"]
+
+            # 9. /licencje (admin) — widać obie instalacje i zgłoszenia
+            bot._dispatch(msg(111, "/licencje", uid=111))
+            txt = tg.last()["text"]
+            assert "Licencje (serwer)" in txt and inst1 in txt and inst2 in txt and req1 in txt, txt
+            assert "Aktywne licencje" in txt and "@tester" in txt and "na zawsze" in txt, txt
+            bot._dispatch(msg(222, "/licencje", uid=222))
+            assert "Brak dostępu" in tg.last()["text"]
+
+            # 10. wycofanie licencji: /cofnij -> bot po odświeżeniu traci dostęp, skaner staje
+            bot._dispatch(msg(222, f"/cofnij {inst1}", uid=222))
+            assert "Brak dostępu" in tg.last()["text"]
+            bot._dispatch(msg(111, "/cofnij zle", uid=111))
+            assert "Użycie" in tg.last()["text"] and "/cofnij INSTANCE" in tg.last()["text"]
+            bot._dispatch(msg(111, f"/cofnij {inst1}", uid=111))
+            assert "Licencja wycofana" in tg.last()["text"] and inst1 in tg.last()["text"]
+            bot._last_lic_refresh = 0.0
+            bot._maybe_refresh_license()
+            assert not ls.instance_active(db) and ls.instance_active(db2)
+            bot._dispatch(msg(222, "/nowy", uid=222))
+            assert "Aktywacja" in tg.last()["text"] and db.get_wizard(222) is None
+            bot._dispatch(msg(555, "/status", uid=555))
+            assert "Licencja: wycofana" in tg.last()["text"], tg.last()["text"]
+            # skaner nie sprawdza filtrów, gdy licencja wycofana
+            bot._dispatch(msg(555, "/f adidas | 20-80", uid=555))
+            assert "Aktywacja" in tg.last()["text"]
+            # (filtr dodany wcześniej nie jest już sprawdzany)
+            with db.conn() as c:
+                c.execute("UPDATE filters SET last_run_at=NULL WHERE id=?", (fid,))
+            sc._cycle()
+            assert db.get_filter(fid)["last_run_at"] is None
+
+            # 11. przywrócenie licencji -> dostęp wraca
+            bot._dispatch(msg(111, f"/przywroc {inst1}", uid=111))
+            assert "Licencja przywrócona" in tg.last()["text"]
+            bot._last_lic_refresh = 0.0
+            bot._maybe_refresh_license()
+            assert ls.instance_active(db)
+            bot._dispatch(msg(222, "/nowy", uid=222))
+            assert "Czego szukać" in tg.last()["text"]
+            bot._dispatch(msg(222, "/anuluj", uid=222))
+
+            # 12. wygaśnięcielicencji (czas minął) -> /status "wygasła", /kod daje nowy kod zgłoszenia (ten sam)
+            srv.lic[inst1]["until"] = int(time.time()) - 10
+            bot._last_lic_refresh = 0.0
+            bot._maybe_refresh_license()
+            assert not ls.instance_active(db)
+            bot._dispatch(msg(222, "/status", uid=222))
+            assert "Licencja: wygasła" in tg.last()["text"], tg.last()["text"]
+            bot._dispatch(msg(222, "/kod", uid=222))
+            assert req1 in tg.last()["text"]
+
+            # 13. przedłużenie: admin wydaje nowy kod dla tego samego zgłoszenia -> nowy kod, stary unieważniony
+            bot._dispatch(msg(111, f"/wydaj {req1} 30", uid=111))
+            code3 = re.search(r"VNT-[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}", tg.last()["text"]).group(0)
+            assert code3 != code1
+            bot._dispatch(msg(222, f"/aktywuj {code1}", uid=222))
+            assert "Nieprawidłowy kod" in tg.last()["text"] or "wykorzystany" in tg.last()["text"]
+            bot._dispatch(msg(222, f"/aktywuj {code3}", uid=222))
+            assert "Licencja aktywna" in tg.last()["text"], tg.last()["text"]
+            new_until = srv.lic[inst1]["until"]
+            assert time.time() + 29 * 86400 < new_until <= time.time() + 30 * 86400 + 5
+            assert ls.instance_active(db)
+
+            # 14. brak połączenia z serwerem: /kod zgłasza błąd, ale ważny token działa dalej (karencja)
+            ls._post, ls._get = (lambda *a, **k: (_ for _ in ()).throw(ls.ServerUnavailable("down"))), (lambda *a, **k: (_ for _ in ()).throw(ls.ServerUnavailable("down")))
+            bot._dispatch(msg(222, "/nowy", uid=222))
+            assert "Czego szukać" in tg.last()["text"]
+            bot._dispatch(msg(222, "/anuluj", uid=222))
+            # (karencja 24 h: token z 25 h temu jest nieważny)
+            with db.conn() as c:
+                c.execute("UPDATE meta SET value=? WHERE key=?", (str(int(time.time()) - 25 * 3600), ls.META_CHECKED))
+            old_token = db.get_meta(ls.META_TOKEN)
+            assert old_token
+            # token ma iat z przed chwilą — symulujemy stary token podmieniając iat w payloadzie nie przejdzie podpisu,
+            # więc sprawdzamy sam mechanizm karencji na poziomie active_state:
+            ls._post, ls._get = srv.post, srv.get
+            ok_g, info_g = ls.active_state(db, now=time.time() + 25 * 3600)
+            assert not ok_g and info_g["reason"] == "stale"
+            ok_now, _ = ls.active_state(db)
+            assert ok_now
+
+            # 15. blokada instalacji przez admina: /blokuj / /odblokuj
+            bot._dispatch(msg(111, f"/blokuj {inst2}", uid=111))
+            assert "Instalacja zablokowana" in tg.last()["text"]
+            bot2._last_lic_refresh = 0.0
+            bot2._maybe_refresh_license()
+            assert not ls.instance_active(db2)
+            bot2._dispatch(msg(444, "/status", uid=444))
+            assert "Licencja: zablokowana" in tg2.last()["text"], tg2.last()["text"]
+            bot._dispatch(msg(111, f"/odblokuj {inst2}", uid=111))
+            assert "Instalacja odblokowana" in tg.last()["text"]
+            bot2._last_lic_refresh = 0.0
+            bot2._maybe_refresh_license()
+            assert ls.instance_active(db2)
+    finally:
+        ls._post, ls._get = orig_post, orig_get
+        for n, v in zip(names, old):
+            setattr(app_config, n, v)
 
 
 def main() -> int:
