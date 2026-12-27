@@ -9,6 +9,24 @@ REPO_URL="${REPO_URL:-https://github.com/sbot70033-bot/vinted-bot}"
 APP_DIR="/opt/vinted-bot"
 
 export DEBIAN_FRONTEND=noninteractive
+export NEEDRESTART_MODE=a
+
+# Jesli poprzednia instalacja zostawila proces apt/dpkg trzymajacy blokade:
+# poczekaj (max 3 min), potem ubij i wyczysc blokady.
+for i in $(seq 1 36); do
+  if ! pgrep -x apt-get >/dev/null 2>&1 && ! pgrep -x dpkg >/dev/null 2>&1 && ! pgrep -x unattended-upgr >/dev/null 2>&1; then
+    break
+  fi
+  echo "apt/dpkg zajete - czekam 5s (prob $i)..."
+  sleep 5
+done
+systemctl stop unattended-upgrades 2>/dev/null || true
+pkill -9 -x apt-get 2>/dev/null || true
+pkill -9 -x dpkg 2>/dev/null || true
+pkill -9 -x unattended-upgr 2>/dev/null || true
+sleep 1
+rm -f /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/cache/apt/archives/lock /var/lib/apt/lists/lock /var/lib/dpkg/updates/* 2>/dev/null || true
+dpkg --configure -a || true
 apt-get update -y
 apt-get install -y python3 python3-venv python3-pip git ca-certificates
 
