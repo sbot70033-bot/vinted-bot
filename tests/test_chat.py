@@ -555,7 +555,7 @@ def test_payment_flow():
 
 # ---------------------------------------------------------------------------
 #  Licencja serwerowa: /kod -> sprzedawca /wydaj -> /aktywuj VNT-...
-#  (odpowiednik chmurowego Workera z worker/vintedbot_license/worker.js w pamięci)
+#  (odpowiednik usługi Cloud Run z gcp_license/service.py w pamięci)
 # ---------------------------------------------------------------------------
 class FakeLicServer:
     def __init__(self, seed: bytes, admin_token: str = "sekret-admina"):
@@ -704,7 +704,7 @@ def test_server_license_flow():
     app_config.ADMIN_IDS = {111}
     app_config.ACCESS_DAYS = 30
     app_config.CONTACT = "@sprzedawca"
-    app_config.LICENSE_SERVER_URL = "https://vintedbot-license.example.workers.dev"
+    app_config.LICENSE_SERVER_URL = "https://vintedbot-license-example-uw.a.run.app"
     app_config.LICENSE_PUBLIC_KEY = ls.b64u_encode(ls.ed25519_public_from_seed(seed))
     app_config.LICENSE_ADMIN_TOKEN = srv.admin_token
     app_config.LICENSE_GRACE_HOURS = 24
