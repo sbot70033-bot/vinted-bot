@@ -2,7 +2,7 @@ name: vinted-bot
 
 on:
   schedule:
-    - cron: "*/5 * * * *"      # co 5 minut (dla repo prywatnego ustaw "*/30 * * * *" - limit darmowych minut)
+    - cron: "*/30 * * * *"      # co 5 minut (dla repo prywatnego ustaw "*/30 * * * *" - limit darmowych minut)
   workflow_dispatch:
 
 permissions:
