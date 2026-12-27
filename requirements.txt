@@ -1,0 +1,4 @@
+requests>=2.31,<3
+curl_cffi>=0.7
+playwright>=1.48
+huggingface_hub>=0.25
