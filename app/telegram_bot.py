@@ -10,7 +10,7 @@ from typing import Any, Callable
 from . import config, vinted
 from .license import normalize_key, verify_key
 from .telegram_api import TelegramAPI, TelegramError
-from .wizard import INTERVAL_BUTTONS, Wizard
+from .wizard import INTERVAL_BUTTONS, Wizard, parse_price_range
 
 log = logging.getLogger(__name__)
 
@@ -44,11 +44,13 @@ def ago(ts: int | None) -> str:
     return f"{diff // 86400} dni temu"
 
 
-COMMANDS = "/nowy /filtry /test /katalog /ustawienia /stop /wznow /status /pomoc"
+COMMANDS = "/f /nowy /filtry /test /katalog /ustawienia /stop /wznow /status /pomoc"
 
 HELP_TEXT = (
     "ℹ️ <b>Pomoc</b>\n\n"
     "<b>Komendy</b>\n"
+    "• <code>/f fraza | cena | rozmiar | stan</code> — filtr w jednej wiadomości, np. "
+    "<code>/f nike bluza | 20-80 | M | bardzo dobry</code> (pola można pomijać, <code>-</code> = brak)\n"
     "• <code>/nowy</code> — kreator nowego filtru (fraza, kategoria, cena, rozmiar, stan, serwis, częstotliwość)\n"
     "• <code>/filtry</code> — lista filtrów z przyciskami: test, pauza/wznowienie, usuwanie\n"
     "• <code>/test ID</code> — sprawdź filtr od razu i zobacz 5 przykładowych ofert\n"
@@ -183,6 +185,9 @@ class Bot:
             return
         handlers: dict[str, Callable[[str, int, dict[str, Any]], None]] = {
             "/start": self.cmd_start,
+            "/f": self.cmd_quick,
+            "/szybki": self.cmd_quick,
+            "/quick": self.cmd_quick,
             "/nowy": self.cmd_new,
             "/add": self.cmd_new,
             "/filtry": self.cmd_list,
@@ -227,6 +232,76 @@ class Bot:
 
     def cmd_help(self, arg: str, chat_id: int, user: dict[str, Any]) -> None:
         self._reply(chat_id, HELP_TEXT, reply_markup=self._menu())
+
+    def cmd_quick(self, arg: str, chat_id: int, user: dict[str, Any]) -> None:
+        """Filtr w jednej wiadomosci:  /f fraza | cena | rozmiar | stan"""
+        if not self._licensed(chat_id, user):
+            return
+        raw = (arg or "").strip()
+        if not raw:
+            self._reply(
+                chat_id,
+                "Użycie: <code>/f nike bluza | 20-80 | M, L | bardzo dobry</code>\n"
+                "Pola można pomijać, <code>-</code> oznacza „brak”:\n"
+                "• <code>/f nike bluza | 20-80</code> — tylko fraza i cena\n"
+                "• <code>/f - | -80 | 38</code> — do 80 zł, rozmiar 38, bez frazy\n"
+                "• <code>/f kurtka the north face | | L | nowy bez metki, bardzo dobry</code>",
+            )
+            return
+
+        def blank(value: str) -> bool:
+            return value.strip().lower() in ("", "-", "pomiń", "pomin", "brak", "x")
+
+        parts = [p.strip() for p in raw.split("|")]
+        parts += [""] * (4 - len(parts))
+        query = "" if blank(parts[0]) else parts[0][:100]
+        price_from = price_to = None
+        if not blank(parts[1]):
+            try:
+                price_from, price_to = parse_price_range(parts[1])
+            except ValueError:
+                self._reply(chat_id, "❌ Nie rozumiem ceny. Format: <code>20-80</code>, <code>-80</code>, <code>20-</code> albo <code>-</code>.")
+                return
+        size_ids: list[int] = []
+        sizes_raw: list[str] = []
+        sizes_text = ""
+        if not blank(parts[2]):
+            size_ids, sizes_raw = vinted.resolve_sizes(parts[2])
+            sizes_text = parts[2][:120]
+        conds = [] if blank(parts[3]) else vinted.resolve_conditions(parts[3])
+        if not (query or price_from is not None or price_to is not None or sizes_text or conds):
+            self._reply(chat_id, "❌ Pusty filtr — podaj przynajmniej frazę albo cenę/rozmiar/stan.")
+            return
+        data: dict[str, Any] = {
+            "name": (query or "Filtr")[:60],
+            "search_text": query or None,
+            "price_from": price_from,
+            "price_to": price_to,
+            "size_ids": size_ids,
+            "sizes_raw": sizes_raw,
+            "sizes_text": sizes_text,
+            "conditions": conds,
+            "domain": vinted.DEFAULT_DOMAIN,
+            "interval": None,
+            "order_by": "newest_first",
+        }
+        fid = self.db.create_filter(chat_id, data)
+        bits: list[str] = []
+        if query:
+            bits.append(f"🔎 <code>{esc(query)}</code>")
+        if price_from is not None or price_to is not None:
+            lo = vinted.fmt_money(price_from) if price_from is not None else "0"
+            hi = vinted.fmt_money(price_to) if price_to is not None else "∞"
+            bits.append(f"💰 {lo}–{hi} zł")
+        if sizes_text:
+            bits.append(f"📏 {esc(sizes_text)}")
+        if conds:
+            bits.append("🏷 " + esc(", ".join(conds)))
+        self._reply(
+            chat_id,
+            f"✅ <b>Filtr #{fid} zapisany</b> «{esc(data['name'])}»\n" + " · ".join(bits) +
+            "\n\nPierwsze sprawdzenie: najbliższy tick. Zarządzaj: /filtry",
+        )
 
     def cmd_new(self, arg: str, chat_id: int, user: dict[str, Any]) -> None:
         if not self._licensed(chat_id, user):
