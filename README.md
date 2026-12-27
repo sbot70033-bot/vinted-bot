@@ -148,6 +148,11 @@ a bazę odzyska z datasetu (`app/hf_sync.py`).
 | `PAYMENT_BLIK`, `PAYMENT_RECEIVER` | puste | numer BLIK / przelew i odbiorca pokazywani przy aktywacji |
 | `PAYMENT_URL` | puste | link do płatności online (przycisk „Zapłać online” w bocie) |
 | `CONTACT` | puste | kontakt do admina pokazywany przy aktywacji |
+| `LICENSE_SERVER_URL` | puste | adres Workera licencji (np. `https://vintedbot-license.<subdomena>.workers.dev`); puste = tryb offline z kluczami `VNT-…` |
+| `LICENSE_PUBLIC_KEY` | wbudowany | klucz publiczny Ed25519 serwera (base64url); puste = `DEFAULT_PUBLIC_KEY` z `app/license_server.py` |
+| `LICENSE_ADMIN_TOKEN` | puste | sekret `ADMIN_TOKEN` Workera — **tylko w bocie sprzedawcy** (wydawanie kodów `/wydaj`) |
+| `LICENSE_GRACE_HOURS` | `24` | ile godzin bez połączenia z serwerem licencja jeszcze działa (karencja offline) |
+| `LICENSE_CHECK_INTERVAL` | `1800` | co ile sekund bot odświeża token licencji na serwerze |
 | `LOG_LEVEL` | `INFO` | poziom logowania (log też w `data/bot.log`) |
 
 ---
@@ -167,8 +172,13 @@ a bazę odzyska z datasetu (`app/hf_sync.py`).
 | `/status` | liczba filtrów, stan dostępu, limity Vinted, częstotliwość |
 | `/anuluj` | przerwanie kreatora |
 | `/kup` (też `/oplata`, `/zaplac`) | cennik (plan miesięczny + dożywotni), sposoby płatności, status dostępu |
-| `/aktywuj KLUCZ` | aktywacja kluczem licencyjnym (dostęp bezterminowy) |
+| `/kod` | kod zgłoszenia `VB-XXXX-XXXX` do aktywacji licencji serwerowej (ważny 7 dni) |
+| `/aktywuj KOD` | wpisanie kodu aktywacyjnego od sprzedawcy (`VNT-XXXX-XXXX-XXXX` — serwerowo; `VNT-…` offline — bez serwera) |
 | `/admin` | statystyki + płatności (tylko `ADMIN_IDS`) |
+| `/wydaj VB-XXXX-XXXX [dni]` (admin) | wydaje kod aktywacyjny `VNT-…` dla zgłoszenia (bez dni = `ACCESS_DAYS`, `0` = na zawsze) |
+| `/licencje` (admin) | aktywne licencje, zgłoszenia, wycofane/zablokowane instalacje (z serwera) |
+| `/cofnij INSTANCE` / `/przywroc INSTANCE` (admin) | wycofuje / przywraca licencję instalacji |
+| `/blokuj INSTANCE` / `/odblokuj INSTANCE` (admin) | blokuje / odblokowuje instalację |
 | `/platnosci` (admin) | oczekujące płatności z przyciskami dopasowanymi do planu: ✅ Aktywuj / ♾ Na zawsze / 📅 +30 dni / ❌ Odrzuć |
 | `/klucz [ile] [notatka]` (admin) | generuje klucze licencyjne (np. `/klucz 3 jan`) |
 | `/nadaj ID\|@nick [dni]` (admin) | nadaje dostęp (bez dni = `ACCESS_DAYS`, `0` = na zawsze) |
@@ -185,6 +195,34 @@ a bazę odzyska z datasetu (`app/hf_sync.py`).
 5. Alternatywnie admin może: `/klucz 3 jan` (3 klucze, które sprzedaje się np. przez stronę `sell/`) → kupujący wpisuje `/aktywuj KLUCZ` (dostęp bezterminowy); albo ręcznie `/nadaj 123456789 30` / `/nadaj @nick 0`.
 
 Ważne: płatność nie jest weryfikowana automatycznie przez bank — admin potwierdza ją jednym kliknięciem (albo odrzuca). Klucze offline generujesz też `python sell/keys.py new` (ten sam `LICENSE_SECRET`).
+
+### Licencja serwerowa (kod zgłoszenia → kod aktywacyjny → dostęp)
+
+Tryb dla paczki sprzedawanej kupującemu, który uruchamia własną kopię bota. Zamiast klucza offline
+(który da się podrobić, bo `LICENSE_SECRET` jedzie w paczce) licencję wydaje serwer
+**Cloudflare Worker** (`worker/vintedbot_license/` — darmowy, 24/7, bez Twojego komputera).
+Włącza się go, ustawiając `LICENSE_SERVER_URL` (szczegóły wdrożenia: `worker/vintedbot_license/README.md`).
+
+1. Kupujący (jego bot, `REQUIRE_LICENSE=1`, `LICENSE_SERVER_URL=…`) pisze `/kod` → bot dostaje z serwera
+   **kod zgłoszenia** `VB-XXXX-XXXX` (ważny 7 dni, przypisany do jego instalacji bota i konta Telegram).
+2. Kupujący wysyła kod zgłoszenia sprzedawcy. Sprzedawca (w swoim bocie z `LICENSE_ADMIN_TOKEN`) pisze
+   `/wydaj VB-XXXX-XXXX` (kod na `ACCESS_DAYS` dni) albo `/wydaj VB-XXXX-XXXX 0` (na zawsze) → dostaje
+   **kod aktywacyjny** `VNT-XXXX-XXXX-XXXX` (ważny 7 dni) i odsyła go kupującemu.
+3. Kupujący wpisuje `/aktywuj VNT-XXXX-XXXX-XXXX` → bot wysyła kod na serwer, serwer sprawdza instalację
+   i konto, **oznacza kod jako wykorzystany** (jednorazowy) i zwraca podpisany token Ed25519. Bot weryfikuje
+   podpis wbudowanym kluczem publicznym i się odblokowuje.
+4. Co `LICENSE_CHECK_INTERVAL` (30 min) bot odświeża token (`/api/status`) — bez połączenia z serwerem działa
+   jeszcze `LICENSE_GRACE_HOURS` (24 h). `/cofnij INSTANCE`, `/blokuj INSTANCE` na serwerze odbierają dostęp
+   przy najbliższym odświeżeniu; `/licencje` pokazuje aktywne licencje i zgłoszenia; `/przywroc`, `/odblokuj` cofają.
+
+W trybie serwerowym licencja należy do **instalacji** bota (nie do pojedynczego użytkownika): po aktywacji
+wszyscy użytkownicy tego bota mają dostęp i skaner sprawdza wszystkie filtry; admin nie omija bramki.
+Kody są przypisane do instalacji i konta — ten sam kod w innym bocie albo na innym koncie nie zadziała,
+a drugie wpisanie użytego kodu kończy się „Ten kod został już wykorzystany”. Ponowne `/wydaj` dla tego
+samego zgłoszenia unieważnia poprzedni niewykorzystany kod. Po 10 błędnych kodach instalacja zostaje
+zablokowana (`/odblokuj INSTANCE`).
+
+Bez `LICENSE_SERVER_URL` bot działa jak dotychczas (klucze offline `VNT-…` z `/klucz` / `sell/keys.py`).
 
 W kreatorze: `/pomiń` (albo „pomiń”) pomija pytanie, przyciski wybierają serwis i częstotliwość.
 Kategorie można wpisać nazwą (np. `bluzy`, `buty męskie`) albo ID.
@@ -270,9 +308,12 @@ chroni przed uruchomieniem dwóch instancji.
 ## 5. Testy
 
 ```bash
-python tests/test_core.py       # parser flight (fixture), parametry zapytań, rozmiary/stany, licencje, DB
-python tests/test_scanner.py    # baseline, wysyłka nowych, limit na przebieg, filtry lokalne, cooldown 403
-python tests/test_chat.py       # symulacja całej rozmowy: /start, /f, kreator, /filtry, /test, pauza, usuwanie, licencja
+python tests/test_core.py          # parser flight (fixture), parametry zapytań, rozmiary/stany, licencje, DB
+python tests/test_scanner.py       # baseline, wysyłka nowych, limit na przebieg, filtry lokalne, cooldown 403
+python tests/test_chat.py          # symulacja całej rozmowy: /start, /f, kreator, /filtry, /test, pauza, usuwanie,
+                                   #   licencja offline i serwerowa (/kod → /wydaj → /aktywuj, jednorazowość, cofnięcie)
+python tests/test_license_worker.py  # serwer licencji: worker.js w Node (Ed25519) → token weryfikowany w Pythonie + klient HTTP
+node tests/test_worker_license.mjs   # sam scenariusz Workera (wywoływany też przez test_license_worker.py; wymaga Node 20+)
 ```
 
 `tests/fixture_flight.html` to wycięty fragment prawdziwej strony katalogu Vinted — jeśli Vinted
@@ -294,8 +335,11 @@ app/telegram_api.py     # minimalne Bot API (getUpdates, sendMessage/Photo, call
 app/notifier.py         # format powiadomień i wysyłka (zdjęcie → fallback tekst)
 app/wizard.py           # kreator filtru (/nowy): kroki, walidacja, podsumowanie
 app/scanner.py          # pętla skanera, baseline, powiadomienia, cooldown
-app/telegram_bot.py     # long polling, komendy, menu, callbacki, licencja
-app/license.py          # klucze HMAC (VNT-…), bez serwera
+app/telegram_bot.py     # long polling, komendy, menu, callbacki, licencja (offline + serwerowa)
+app/license.py          # klucze HMAC (VNT-…), bez serwera (tryb offline)
+app/license_server.py   # klient serwera licencji: kody VB-/VNT-, tokeny Ed25519, karencja offline
+worker/vintedbot_license/# serwer licencji na Cloudflare Workers (worker.js + instrukcja wdrożenia)
+.secrets/               # (lokalnie, w .gitignore) sekrety Workera: TOKEN_KEY, ADMIN_TOKEN
 sell/index.html         # strona sprzedażowa 499,99 zł (podmień PAYMENT_URL i CONTACT)
 sell/keys.py            # generowanie/weryfikacja kluczy: new / verify
 sell/oferta.md          # teksty sprzedażowe, wdrożenie licencji, checklist
@@ -310,8 +354,8 @@ tests/, tools/          # testy offline; tools/gh_push.py (wgrywanie zmian do re
 Skrót (pełna instrukcja w `sell/oferta.md`):
 1. `sell/index.html` — podmień na dole `PAYMENT_URL` i `CONTACT`, wrzuć na hosting statyczny.
 2. W wersji sprzedażowej `.env`: `REQUIRE_LICENSE=1`, długi `LICENSE_SECRET`, `PLAN_LIFETIME_LABEL=499,99 zł — na zawsze` (pakiet `sell/` bez zmian; `PRICE_LABEL` nie jest już używany).
-3. Klucz dla kupującego: `python sell/keys.py new jan-kowalski 1`.
-4. Kupujący: `/start` → płatność → `/aktywuj VNT-…` → `/nowy`.
+3. Klucz dla kupującego (tryb offline): `python sell/keys.py new jan-kowalski 1`, albo — bezpieczniej — licencja serwerowa: wdróż `worker/vintedbot_license/`, w paczce kupującego ustaw `REQUIRE_LICENSE=1` i `LICENSE_SERVER_URL=…`, a kod wydawaj komendą `/wydaj` (patrz „Licencja serwerowa” wyżej).
+4. Kupujący: `/start` → płatność → `/aktywuj VNT-…` → `/nowy` (offline) albo `/kod` → `/wydaj` u sprzedawcy → `/aktywuj VNT-…` (serwerowo).
 
 ---
 
@@ -328,6 +372,11 @@ Skrót (pełna instrukcja w `sell/oferta.md`):
 | `/test` nic nie znajduje, choć na Vinted są oferty | zawęź frazę lub użyj `/katalog`, sprawdź rozmiar (etykieta musi zawierać podany token, np. `M` nie trafi w `EU 38`) i zakres ceny |
 | Brak kategorii w `/katalog` | pierwsze wyszukiwanie pobiera drzewo z Vinted (1 zapytanie); potem działa z bazy |
 | „Nieprawidłowy klucz” | klucz musi pochodzić z tego samego `LICENSE_SECRET`; przepisz cały, z prefiksem `VNT-` |
+| „Ten kod został już wykorzystany” | kod aktywacyjny jest jednorazowy — sprzedawca musi wydać nowy (`/wydaj` dla tego samego kodu zgłoszenia, `/kod` u kupującego) |
+| „Ten kod wydano dla innej instalacji bota” | kod z innego zgłoszenia — kupujący ma wysłać `/kod` w tym bocie, w którym chce aktywować |
+| „Serwer licencji nie odpowiada” / „Nie mogę połączyć się z serwerem licencji” | sprawdź `LICENSE_SERVER_URL` i `/health` Workera; przy ważnym tokenie bot działa jeszcze `LICENSE_GRACE_HOURS` |
+| Worker: `token_key_ready: false` | w Cloudflare brakuje sekretu `TOKEN_KEY` (albo zły JSON JWK) — dodaj sekret i Deploy |
+| `/wydaj` → „Brak LICENSE_ADMIN_TOKEN” | dodaj `LICENSE_ADMIN_TOKEN` (sekret `ADMIN_TOKEN` Workera) do `.env` swojego bota i zrestartuj |
 | Powiadomienie bez zdjęcia | bot automatycznie wysyła wersję tekstową z linkiem, gdy Vinted nie ma zdjęcia lub Telegram odrzuci URL |
 | Bot nie odpowiada | sprawdź `data/bot.log`; upewnij się, że token jest ważny i tylko jedna instancja działa |
 
