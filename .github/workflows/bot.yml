@@ -46,8 +46,19 @@ jobs:
           rm -f data/bot.lock data/bot.db-wal data/bot.db-shm data/bot.log || true
           git config user.name "vinted-bot"
           git config user.email "vinted-bot@users.noreply.github.com"
-          git add -A data/bot.db
-          if ! git diff --cached --quiet; then
-            git commit -m "state sync [skip ci]"
-            git push
-          fi
+          for i in 1 2 3 4 5; do
+            git add -A data/bot.db
+            if git diff --cached --quiet; then
+              echo "state unchanged"
+              break
+            fi
+            git commit -m "state sync [skip ci]" || true
+            if git push; then
+              echo "state pushed (attempt $i)"
+              break
+            fi
+            echo "push rejected - rebasing onto remote state (attempt $i)"
+            git fetch origin main
+            git reset --soft origin/main
+            sleep 2
+          done
