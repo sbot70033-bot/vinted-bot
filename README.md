@@ -148,9 +148,9 @@ a bazę odzyska z datasetu (`app/hf_sync.py`).
 | `PAYMENT_BLIK`, `PAYMENT_RECEIVER` | puste | numer BLIK / przelew i odbiorca pokazywani przy aktywacji |
 | `PAYMENT_URL` | puste | link do płatności online (przycisk „Zapłać online” w bocie) |
 | `CONTACT` | puste | kontakt do admina pokazywany przy aktywacji |
-| `LICENSE_SERVER_URL` | puste | adres Workera licencji (np. `https://vintedbot-license.<subdomena>.workers.dev`); puste = tryb offline z kluczami `VNT-…` |
+| `LICENSE_SERVER_URL` | puste | adres usługi Cloud Run (np. `https://vintedbot-license-xxxxx-uw.a.run.app`); puste = tryb offline z kluczami `VNT-…` |
 | `LICENSE_PUBLIC_KEY` | wbudowany | klucz publiczny Ed25519 serwera (base64url); puste = `DEFAULT_PUBLIC_KEY` z `app/license_server.py` |
-| `LICENSE_ADMIN_TOKEN` | puste | sekret `ADMIN_TOKEN` Workera — **tylko w bocie sprzedawcy** (wydawanie kodów `/wydaj`) |
+| `LICENSE_ADMIN_TOKEN` | puste | sekret `ADMIN_TOKEN` z Cloud Run — **tylko w bocie sprzedawcy** (wydawanie kodów `/wydaj`) |
 | `LICENSE_GRACE_HOURS` | `24` | ile godzin bez połączenia z serwerem licencja jeszcze działa (karencja offline) |
 | `LICENSE_CHECK_INTERVAL` | `1800` | co ile sekund bot odświeża token licencji na serwerze |
 | `LOG_LEVEL` | `INFO` | poziom logowania (log też w `data/bot.log`) |
@@ -200,8 +200,8 @@ Ważne: płatność nie jest weryfikowana automatycznie przez bank — admin pot
 
 Tryb dla paczki sprzedawanej kupującemu, który uruchamia własną kopię bota. Zamiast klucza offline
 (który da się podrobić, bo `LICENSE_SECRET` jedzie w paczce) licencję wydaje serwer
-**Cloudflare Worker** (`worker/vintedbot_license/` — darmowy, 24/7, bez Twojego komputera).
-Włącza się go, ustawiając `LICENSE_SERVER_URL` (szczegóły wdrożenia: `worker/vintedbot_license/README.md`).
+**Google Cloud Run + Firestore** (`gcp_license/` — darmowy próg, 24/7, bez Twojego komputera).
+Włącza się go, ustawiając `LICENSE_SERVER_URL` (szczegóły wdrożenia: `gcp_license/README.md`).
 
 1. Kupujący (jego bot, `REQUIRE_LICENSE=1`, `LICENSE_SERVER_URL=…`) pisze `/kod` → bot dostaje z serwera
    **kod zgłoszenia** `VB-XXXX-XXXX` (ważny 7 dni, przypisany do jego instalacji bota i konta Telegram).
@@ -312,8 +312,7 @@ python tests/test_core.py          # parser flight (fixture), parametry zapytań
 python tests/test_scanner.py       # baseline, wysyłka nowych, limit na przebieg, filtry lokalne, cooldown 403
 python tests/test_chat.py          # symulacja całej rozmowy: /start, /f, kreator, /filtry, /test, pauza, usuwanie,
                                    #   licencja offline i serwerowa (/kod → /wydaj → /aktywuj, jednorazowość, cofnięcie)
-python tests/test_license_worker.py  # serwer licencji: worker.js w Node (Ed25519) → token weryfikowany w Pythonie + klient HTTP
-node tests/test_worker_license.mjs   # sam scenariusz Workera (wywoływany też przez test_license_worker.py; wymaga Node 20+)
+python tests/test_gcp_license.py    # serwer licencji (Cloud Run): aplikacja WSGI w pamięci + klient HTTP, Ed25519, Firestore-transakcje
 ```
 
 `tests/fixture_flight.html` to wycięty fragment prawdziwej strony katalogu Vinted — jeśli Vinted
@@ -338,8 +337,8 @@ app/scanner.py          # pętla skanera, baseline, powiadomienia, cooldown
 app/telegram_bot.py     # long polling, komendy, menu, callbacki, licencja (offline + serwerowa)
 app/license.py          # klucze HMAC (VNT-…), bez serwera (tryb offline)
 app/license_server.py   # klient serwera licencji: kody VB-/VNT-, tokeny Ed25519, karencja offline
-worker/vintedbot_license/# serwer licencji na Cloudflare Workers (worker.js + instrukcja wdrożenia)
-.secrets/               # (lokalnie, w .gitignore) sekrety Workera: TOKEN_KEY, ADMIN_TOKEN
+gcp_license/             # serwer licencji na Google Cloud Run + Firestore (aplikacja WSGI + instrukcja wdrożenia)
+.secrets/               # (lokalnie, w .gitignore) sekrety usługi: TOKEN_KEY, ADMIN_TOKEN
 sell/index.html         # strona sprzedażowa 499,99 zł (podmień PAYMENT_URL i CONTACT)
 sell/keys.py            # generowanie/weryfikacja kluczy: new / verify
 sell/oferta.md          # teksty sprzedażowe, wdrożenie licencji, checklist
@@ -354,7 +353,7 @@ tests/, tools/          # testy offline; tools/gh_push.py (wgrywanie zmian do re
 Skrót (pełna instrukcja w `sell/oferta.md`):
 1. `sell/index.html` — podmień na dole `PAYMENT_URL` i `CONTACT`, wrzuć na hosting statyczny.
 2. W wersji sprzedażowej `.env`: `REQUIRE_LICENSE=1`, długi `LICENSE_SECRET`, `PLAN_LIFETIME_LABEL=499,99 zł — na zawsze` (pakiet `sell/` bez zmian; `PRICE_LABEL` nie jest już używany).
-3. Klucz dla kupującego (tryb offline): `python sell/keys.py new jan-kowalski 1`, albo — bezpieczniej — licencja serwerowa: wdróż `worker/vintedbot_license/`, w paczce kupującego ustaw `REQUIRE_LICENSE=1` i `LICENSE_SERVER_URL=…`, a kod wydawaj komendą `/wydaj` (patrz „Licencja serwerowa” wyżej).
+3. Klucz dla kupującego (tryb offline): `python sell/keys.py new jan-kowalski 1`, albo — bezpieczniej — licencja serwerowa: wdróż `gcp_license/` na Google Cloud Run, w paczce kupującego ustaw `REQUIRE_LICENSE=1` i `LICENSE_SERVER_URL=…`, a kod wydawaj komendą `/wydaj` (patrz „Licencja serwerowa” wyżej).
 4. Kupujący: `/start` → płatność → `/aktywuj VNT-…` → `/nowy` (offline) albo `/kod` → `/wydaj` u sprzedawcy → `/aktywuj VNT-…` (serwerowo).
 
 ---
@@ -374,9 +373,9 @@ Skrót (pełna instrukcja w `sell/oferta.md`):
 | „Nieprawidłowy klucz” | klucz musi pochodzić z tego samego `LICENSE_SECRET`; przepisz cały, z prefiksem `VNT-` |
 | „Ten kod został już wykorzystany” | kod aktywacyjny jest jednorazowy — sprzedawca musi wydać nowy (`/wydaj` dla tego samego kodu zgłoszenia, `/kod` u kupującego) |
 | „Ten kod wydano dla innej instalacji bota” | kod z innego zgłoszenia — kupujący ma wysłać `/kod` w tym bocie, w którym chce aktywować |
-| „Serwer licencji nie odpowiada” / „Nie mogę połączyć się z serwerem licencji” | sprawdź `LICENSE_SERVER_URL` i `/health` Workera; przy ważnym tokenie bot działa jeszcze `LICENSE_GRACE_HOURS` |
-| Worker: `token_key_ready: false` | w Cloudflare brakuje sekretu `TOKEN_KEY` (albo zły JSON JWK) — dodaj sekret i Deploy |
-| `/wydaj` → „Brak LICENSE_ADMIN_TOKEN” | dodaj `LICENSE_ADMIN_TOKEN` (sekret `ADMIN_TOKEN` Workera) do `.env` swojego bota i zrestartuj |
+| „Serwer licencji nie odpowiada” / „Nie mogę połączyć się z serwerem licencji” | sprawdź `LICENSE_SERVER_URL` i `/health` usługi Cloud Run; przy ważnym tokenie bot działa jeszcze `LICENSE_GRACE_HOURS` |
+| Cloud Run: `token_key_ready: false` | w usłudze brakuje sekretu `TOKEN_KEY` (albo zły JSON JWK) — sprawdź `--set-secrets` i uprawnienia `roles/secretmanager.secretAccessor` |
+| `/wydaj` → „Brak LICENSE_ADMIN_TOKEN” | dodaj `LICENSE_ADMIN_TOKEN` (sekret `ADMIN_TOKEN` Cloud Run) do `.env` swojego bota i zrestartuj |
 | Powiadomienie bez zdjęcia | bot automatycznie wysyła wersję tekstową z linkiem, gdy Vinted nie ma zdjęcia lub Telegram odrzuci URL |
 | Bot nie odpowiada | sprawdź `data/bot.log`; upewnij się, że token jest ważny i tylko jedna instancja działa |
 
